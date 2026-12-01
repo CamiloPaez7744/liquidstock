@@ -631,20 +631,117 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
     return closed;
   });
 
-  // Mark pending ally settlements as paid
+  // Mark pending ally settlements as paid + record editable outflow in cash_expenses (Finance Ledger)
   app.post("/api/v1/branches/:branchId/allies/:allyId/settle", async (request, reply) => {
     const { branchId, allyId } = request.params as { branchId: string; allyId: string };
-    const auth = await requireBranchModulePermission(request, reply, branchId, "cash", "edit");
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, allyId, "Aliado")) {
+      return;
+    }
+    const auth = await requireBranchAnyModulePermission(request, reply, branchId, [
+      { moduleId: "cash", requiredLevel: "edit" },
+      { moduleId: "finance", requiredLevel: "edit" },
+    ]);
     if (!auth) return;
 
-    const res = await db.query(
-      `UPDATE ally_settlement_entries
-       SET status = 'settled', settled_at = now(), settled_by = $3
-       WHERE branch_id = $1 AND ally_id = $2 AND status = 'pending'
-       RETURNING id, amount_payable::float8 AS "amountPayable"`,
-      [branchId, allyId, auth.userId],
-    );
-    return { settledCount: res.rowCount ?? 0 };
+    const parsed = z
+      .object({
+        paymentMethodId: z.string().uuid().optional().nullable(),
+        notes: z.string().trim().max(200).optional().nullable(),
+      })
+      .safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: "INVALID_ALLY_SETTLEMENT",
+        message: "Selecciona un medio de pago válido para liquidar al aliado.",
+        issues: parsed.error.issues,
+      });
+    }
+
+    const result = await withTransaction(async (client) => {
+      const allyRes = await client.query<{ name: string }>(
+        `SELECT name FROM allies WHERE id = $1 AND branch_id = $2`,
+        [allyId, branchId],
+      );
+      const allyName = allyRes.rows[0]?.name ?? "Aliado";
+
+      let resolvedPm: { id: string; name: string } | null = null;
+      if (parsed.data.paymentMethodId) {
+        const pmRes = await client.query<{ id: string; name: string }>(
+          `SELECT id, name FROM payment_methods WHERE id = $1 AND branch_id = $2 AND is_active = true`,
+          [parsed.data.paymentMethodId, branchId],
+        );
+        if (!pmRes.rows[0]) {
+          throw new Error("INVALID_PAYMENT_METHOD");
+        }
+        resolvedPm = pmRes.rows[0];
+      } else {
+        const defaultPmRes = await client.query<{ id: string; name: string }>(
+          `SELECT id, name
+           FROM payment_methods
+           WHERE branch_id = $1 AND is_active = true
+           ORDER BY counts_as_physical_cash DESC, is_internal_vault ASC, sort_order ASC
+           LIMIT 1`,
+          [branchId],
+        );
+        resolvedPm = defaultPmRes.rows[0] ?? null;
+      }
+
+      const settledRes = await client.query<{ id: string; amount_payable: string }>(
+        `UPDATE ally_settlement_entries
+         SET status = 'settled', settled_at = now(), settled_by = $3
+         WHERE branch_id = $1 AND ally_id = $2 AND status = 'pending'
+         RETURNING id, amount_payable::text`,
+        [branchId, allyId, auth.userId],
+      );
+
+      const settledCount = settledRes.rows.length;
+      const totalSettled =
+        Math.round(
+          settledRes.rows.reduce((acc, r) => acc + Number(r.amount_payable), 0) * 100,
+        ) / 100;
+
+      let cashExpenseId: string | null = null;
+      if (settledCount > 0 && totalSettled > 0 && resolvedPm) {
+        const openShiftRes = await client.query<{ id: string }>(
+          `SELECT id FROM cash_shifts WHERE branch_id = $1 AND status = 'open' LIMIT 1`,
+          [branchId],
+        );
+        const shiftId = openShiftRes.rows[0]?.id ?? null;
+        cashExpenseId = generateUuidV7();
+        const noteSuffix = parsed.data.notes ? ` · ${parsed.data.notes}` : "";
+        const desc = `Liquidación aliado: ${allyName} (${settledCount} ítem${settledCount === 1 ? "" : "s"})${noteSuffix}`.slice(
+          0,
+          200,
+        );
+        await client.query(
+          `INSERT INTO cash_expenses
+             (id, branch_id, cash_shift_id, payment_method_id, category, description, amount, reference_type, reference_id, created_by)
+           VALUES ($1, $2, $3, $4, 'insumos', $5, $6, 'ally_settlement', $7, $8)`,
+          [cashExpenseId, branchId, shiftId, resolvedPm.id, desc, totalSettled, allyId, auth.userId],
+        );
+      }
+
+      return {
+        settledCount,
+        totalSettled,
+        allyName,
+        paymentMethodId: resolvedPm?.id ?? null,
+        paymentMethodName: resolvedPm?.name ?? null,
+        cashExpenseId,
+      };
+    });
+
+    if (result.settledCount > 0) {
+      branchHub.broadcast({
+        type: "SHIFT_UPDATED",
+        branchId,
+        originDeviceId: "cash",
+        timestamp: new Date().toISOString(),
+        payload: { action: "ALLY_SETTLED", ...result },
+      });
+    }
+
+    return result;
   });
 
   // ============================================================================

@@ -206,6 +206,9 @@ export function CashShiftView({
   const [paySupplierNotes, setPaySupplierNotes] = useState("");
 
   const [allyPending, setAllyPending] = useState<AllyPendingGroup[]>([]);
+  const [settleAllyId, setSettleAllyId] = useState<string | null>(null);
+  const [settleAllyMethodId, setSettleAllyMethodId] = useState("");
+  const [settleAllyNotes, setSettleAllyNotes] = useState("");
   const [shiftHistory, setShiftHistory] = useState<ClosedShiftRow[]>([]);
 
   const treasuryAccounts =
@@ -499,15 +502,31 @@ export function CashShiftView({
   };
 
   const handleSettleAlly = async (allyId: string, allyName: string) => {
+    const pmId = settleAllyMethodId || treasuryAccounts[0]?.id;
+    if (!pmId) {
+      notify("err", "Selecciona la cuenta o medio de pago de donde sale el dinero.");
+      return;
+    }
     setBusy(true);
     try {
-      await apiFetch(`/api/v1/branches/${branchId}/allies/${allyId}/settle`, {
+      const res = await apiFetch<{
+        totalSettled: number;
+        paymentMethodName: string | null;
+      }>(`/api/v1/branches/${branchId}/allies/${allyId}/settle`, {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          paymentMethodId: pmId,
+          notes: settleAllyNotes.trim() || undefined,
+        }),
       });
       haptics.success();
+      setSettleAllyId(null);
+      setSettleAllyNotes("");
       await Promise.all([loadDualAccounts(), loadShift()]);
-      notify("ok", `Liquidación de ${allyName} marcada como pagada`);
+      notify(
+        "ok",
+        `Liquidación pagada a ${allyName}: ${formatCOP(res.totalSettled ?? 0)} · Salió de ${res.paymentMethodName ?? "cuenta"} (registrado en Ingresos y Egresos)`,
+      );
     } catch (err) {
       haptics.blocked();
       notify("err", err instanceof Error ? err.message : "No se pudo liquidar el aliado");
@@ -1295,33 +1314,76 @@ export function CashShiftView({
                     Sin saldos pendientes con aliados.
                   </p>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="space-y-2.5">
                     {allyPending.map((a) => (
                       <div
                         key={a.allyId}
-                        className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-background/60 p-3 text-xs"
+                        className="space-y-2 rounded-xl border border-white/10 bg-background/60 p-3 text-xs"
                       >
-                        <div>
-                          <p className="font-bold">{a.allyName}</p>
-                          <p className="text-[11px] text-muted-foreground">
-                            {a.itemsCount} ítem(s) vendidos
-                          </p>
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <p className="font-bold">{a.allyName}</p>
+                            <p className="text-[11px] text-muted-foreground">
+                              {a.itemsCount} ítem(s) vendidos
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2.5 tabular-nums">
+                            <span className="text-sm font-bold text-warning">
+                              {formatCOP(a.totalPending)}
+                            </span>
+                            {(canEdit || canEditFinance || isAdmin) && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  haptics.tap();
+                                  setSettleAllyId(settleAllyId === a.allyId ? null : a.allyId);
+                                  setSettleAllyMethodId(treasuryAccounts[0]?.id ?? "");
+                                  setSettleAllyNotes("");
+                                }}
+                                className="rounded-lg bg-primary px-3 py-1.5 text-[11px] font-bold text-primary-foreground"
+                              >
+                                {settleAllyId === a.allyId ? "Cerrar" : "Liquidar"}
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <div className="flex items-center gap-2.5 tabular-nums">
-                          <span className="text-sm font-bold text-warning">
-                            {formatCOP(a.totalPending)}
-                          </span>
-                          {canEdit && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleSettleAlly(a.allyId, a.allyName)}
-                              className="rounded-lg bg-primary px-3 py-1.5 text-[11px] font-bold text-primary-foreground"
-                            >
-                              Liquidar
-                            </button>
-                          )}
-                        </div>
+
+                        {settleAllyId === a.allyId && (
+                          <div className="space-y-2 border-t border-white/10 pt-2">
+                            <div className="grid gap-2 sm:grid-cols-3">
+                              <select
+                                value={settleAllyMethodId || treasuryAccounts[0]?.id || ""}
+                                onChange={(e) => setSettleAllyMethodId(e.target.value)}
+                                className="rounded-lg border border-white/15 bg-card px-2 py-1.5"
+                              >
+                                {treasuryAccounts.map((acc) => (
+                                  <option key={acc.id} value={acc.id}>
+                                    Sale de: {acc.name}
+                                  </option>
+                                ))}
+                              </select>
+                              <input
+                                type="text"
+                                placeholder="Nota / referencia (opcional)"
+                                value={settleAllyNotes}
+                                onChange={(e) => setSettleAllyNotes(e.target.value)}
+                                className="rounded-lg border border-white/15 bg-card px-2.5 py-1.5"
+                              />
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleSettleAlly(a.allyId, a.allyName)}
+                                className="rounded-lg bg-success px-3 py-1.5 font-bold text-primary-foreground"
+                              >
+                                Confirmar Pago
+                              </button>
+                            </div>
+                            <p className="text-[10px] text-muted-foreground">
+                              Se descontará de la cuenta seleccionada y quedará registrado en Ingresos y Egresos.
+                            </p>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>

@@ -605,16 +605,18 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
     });
     expect(settleNow.statusCode).toBe(200);
     expect(settleNow.json().settledCount).toBe(1);
+    expect(settleNow.json().totalSettled).toBe(21000);
+    expect(settleNow.json().cashExpenseId).toBeTruthy();
 
-    // 4. Close shift and verify shift history records expected cash (200k float + 14k sale + 10k repayment = 224k)
+    // 4. Close shift and verify shift history records expected cash (200k float + 14k sale + 10k repayment - 21k ally cash payout = 203k)
     const closeShift = await app.inject({
       method: "POST",
       url: `/api/v1/branches/${branchId}/shifts/close`,
       headers: authHeader(adminToken),
-      payload: { declaredPhysicalCash: 224000, notes: "Cierre cuadrado", openNextShiftFloat: 200000 },
+      payload: { declaredPhysicalCash: 203000, notes: "Cierre cuadrado", openNextShiftFloat: 200000 },
     });
     expect(closeShift.statusCode).toBe(200);
-    expect(closeShift.json().report.expectedPhysicalCash).toBe(224000);
+    expect(closeShift.json().report.expectedPhysicalCash).toBe(203000);
     expect(closeShift.json().report.cashDiscrepancy).toBe(0);
 
     const historyRes = await app.inject({
@@ -1149,8 +1151,8 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
     expect(waiterCashFlow.statusCode).toBe(200);
     expect(waiterCashFlow.json().period).toBe("daily");
     expect(waiterCashFlow.json().isAdminScope).toBe(false);
-    expect(waiterCashFlow.json().balance.totalOutflows).toBe(35000);
-    expect(waiterCashFlow.json().expenses).toHaveLength(1);
+    expect(waiterCashFlow.json().balance.totalOutflows).toBe(56000); // 21k ally settlement + 35k utility expense
+    expect(waiterCashFlow.json().expenses).toHaveLength(2);
 
     // Admin defaults to monthly and sees grouped movements by payment method
     const adminCashFlow = await app.inject({
@@ -1168,7 +1170,7 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
         movements: Array<{ kind: string }>;
       }>
     ).find((m) => m.paymentMethodId === cashMethodId);
-    expect(cashBucket?.expensesOut).toBe(35000);
+    expect(cashBucket?.expensesOut).toBe(56000);
     expect(cashBucket?.movements.some((mv) => mv.kind === "expense")).toBe(true);
 
     // === NEW FEATURES E2E: POS Table Rename + Custom Extra Charge + Cash Box Extra Inflow ===
@@ -1358,7 +1360,7 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
     };
     const branchCodeForPurge = previewData.branch.code;
     expect(previewData.toDelete.orderItems).toBeGreaterThan(0);
-    expect(previewData.toDelete.cashExpenses).toBe(1);
+    expect(previewData.toDelete.cashExpenses).toBe(2);
     expect(previewData.toDelete.itemsWithTestSales).toBeGreaterThan(0);
     expect(previewData.toPreserve.menuProducts).toBeGreaterThan(0);
     expect(previewData.toPreserve.inventoryItems).toBeGreaterThan(0);
@@ -2091,5 +2093,36 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
     });
     const catsAfter = (postOrderBoot.json().categories as Array<{ id: string }>).map((c) => c.id);
     expect(catsAfter).toEqual(reversedCatIds);
+
+    // 15) Ally Settlement with paymentMethodId -> creates editable cash_expense in Finance Ledger!
+    const settleAllyRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/allies/${allyId}/settle`,
+      headers: authHeader(adminToken),
+      payload: { paymentMethodId: vaultId, notes: "Transferencia al aliado" },
+    });
+    expect(settleAllyRes.statusCode).toBe(200);
+    expect(settleAllyRes.json().settledCount).toBeGreaterThanOrEqual(1);
+    expect(settleAllyRes.json().totalSettled).toBeGreaterThan(0);
+    expect(settleAllyRes.json().cashExpenseId).toBeTruthy();
+    expect(settleAllyRes.json().paymentMethodId).toBe(vaultId);
+
+    const financeAfterAllySettle = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/finance/ledger?period=daily`,
+      headers: authHeader(adminToken),
+    });
+    expect(financeAfterAllySettle.statusCode).toBe(200);
+    const allyExpenseEntry = (
+      financeAfterAllySettle.json().entries as Array<{
+        id: string;
+        referenceType: string | null;
+        paymentMethodId: string;
+        amount: number;
+      }>
+    ).find((e) => e.id === settleAllyRes.json().cashExpenseId);
+    expect(allyExpenseEntry?.referenceType).toBe("ally_settlement");
+    expect(allyExpenseEntry?.paymentMethodId).toBe(vaultId);
+    expect(allyExpenseEntry?.amount).toBe(settleAllyRes.json().totalSettled);
   });
 });

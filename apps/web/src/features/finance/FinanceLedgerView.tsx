@@ -805,7 +805,9 @@ export function FinanceLedgerView({
                                       ? "Compra Stock"
                                       : entry.referenceType === "supplier_payment"
                                         ? "Pago Proveedor"
-                                        : "Egreso"}
+                                        : entry.referenceType === "ally_settlement"
+                                          ? "Pago Aliado"
+                                          : "Egreso"}
                           </span>
                           <span className="truncate font-semibold text-foreground">
                             {entry.description}

@@ -143,12 +143,31 @@ export function TablesPosView({
     );
   }, [store.orderItems, currentSubAccount]);
 
-  // Live count per presentation in the current sub-account for instant thumb feedback
+  // Live count per regular presentation in the current sub-account for instant thumb feedback
   const qtyByPresentationId = useMemo(() => {
     const map = new Map<string, number>();
     for (const item of currentSubItems) {
       if (!item.presentationId) continue;
+      if (item.productKindSnap === "combo" && item.adjustmentReason?.startsWith("Combo: ")) {
+        continue;
+      }
       map.set(item.presentationId, (map.get(item.presentationId) ?? 0) + item.quantity);
+    }
+    return map;
+  }, [currentSubItems]);
+
+  // Live count per combo (presentationId + template name) so combo buttons inside each card show their own counter
+  const comboQtyByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of currentSubItems) {
+      if (
+        item.presentationId &&
+        item.productKindSnap === "combo" &&
+        item.adjustmentReason?.startsWith("Combo: ")
+      ) {
+        const key = `${item.presentationId}:${item.adjustmentReason}`;
+        map.set(key, (map.get(key) ?? 0) + item.quantity);
+      }
     }
     return map;
   }, [currentSubItems]);
@@ -237,6 +256,18 @@ export function TablesPosView({
             const autoSingleOffer =
               promoOffers.find((o) => !o.isManual && o.bundleQty === 1) ?? null;
             const quickOffers = promoOffers.filter((o) => o.bundleQty > 1 || o.isManual);
+            const comboOffers = getMatchingComboTemplatesForPresentation({
+              product,
+              presentation,
+              comboTemplates: store.comboTemplates,
+              alliesById: alliesMap,
+              inventoryById: inventoryMap,
+              presentationMaxServings: availability.available ? availability.maxServings : 0,
+              isoDayOfWeek: isoDay,
+              currentTimeHHMM: hhmm,
+              currentDateYYYYMMDD: yyyymmdd,
+              autoHideClosedAllies: store.featureFlags.autoHideClosedAllies,
+            });
 
             return {
               presentation,
@@ -244,6 +275,7 @@ export function TablesPosView({
               promoOffers,
               autoSingleOffer,
               quickOffers,
+              comboOffers,
             };
           })
           .filter((entry) => {
@@ -274,6 +306,7 @@ export function TablesPosView({
           hasActivePromo: presList.some(
             (e) => e.availability.available && e.promoOffers.length > 0,
           ),
+          hasActiveCombo: presList.some((e) => e.comboOffers.length > 0),
           hasEditionTag: Boolean(product.editionTag?.trim()),
         };
       })
@@ -282,6 +315,7 @@ export function TablesPosView({
     store.menuProducts,
     store.presentations,
     store.promotionRules,
+    store.comboTemplates,
     store.featureFlags,
     categoryOrderMap,
     inventoryMap,
@@ -296,6 +330,11 @@ export function TablesPosView({
     [evaluatedCatalog],
   );
 
+  const comboProductsCount = useMemo(
+    () => evaluatedCatalog.filter((g) => g.hasActiveCombo).length,
+    [evaluatedCatalog],
+  );
+
   const seasonalProductsCount = useMemo(
     () => evaluatedCatalog.filter((g) => g.hasEditionTag).length,
     [evaluatedCatalog],
@@ -307,6 +346,7 @@ export function TablesPosView({
       .filter((group) => {
         if (selectedCategoryId === "all") return true;
         if (selectedCategoryId === "__promos__") return group.hasActivePromo;
+        if (selectedCategoryId === "__combos__") return group.hasActiveCombo;
         if (selectedCategoryId === "__seasonal__") return group.hasEditionTag;
         return group.product.categoryId === selectedCategoryId;
       })
@@ -1415,6 +1455,20 @@ export function TablesPosView({
                 Promos hoy ({promoProductsCount})
               </button>
             )}
+            {comboProductsCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedCategoryId("__combos__")}
+                className={`press-response flex min-h-10 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold ${
+                  selectedCategoryId === "__combos__"
+                    ? "bg-warning text-primary-foreground"
+                    : "border border-warning/40 bg-warning/12 text-warning"
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                Combos ({comboProductsCount})
+              </button>
+            )}
             {seasonalProductsCount > 0 && (
               <button
                 type="button"
@@ -1693,85 +1747,87 @@ export function TablesPosView({
                                 </div>
                               )}
 
-                              {/* Combos unificados (aliado y/o alimento de la casa) para productos de 1 presentación */}
-                              {!disabled && (() => {
-                                const singleCombos = getMatchingComboTemplatesForPresentation({
-                                  product,
-                                  presentation,
-                                  comboTemplates: store.comboTemplates,
-                                  alliesById: alliesMap,
-                                  inventoryById: inventoryMap,
-                                  presentationMaxServings: availability.maxServings,
-                                  isoDayOfWeek: isoDay,
-                                  currentTimeHHMM: hhmm,
-                                  currentDateYYYYMMDD: yyyymmdd,
-                                  autoHideClosedAllies: store.featureFlags.autoHideClosedAllies,
-                                });
-                                if (singleCombos.length === 0) return null;
-                                return (
-                                  <div className="space-y-1.5 border-t border-white/10 pt-2">
-                                    {singleCombos.map((offer) => {
-                                      const baseQty = Math.max(1, offer.template.baseQuantity ?? 1);
-                                      const houseSummary =
-                                        offer.template.fixedRecipes && offer.template.fixedRecipes.length > 0
-                                          ? offer.template.fixedRecipes
-                                              .map((r) => `${r.displayQuantity} ${r.displayUnit} ${r.itemName ?? ""}`.trim())
-                                              .join(" + ")
-                                          : null;
-                                      return (
-                                        <button
-                                          key={`${presentation.id}:combo:${offer.template.id}`}
-                                          type="button"
-                                          disabled={!offer.canFulfill}
-                                          onClick={() => {
-                                            if (!offer.canFulfill) {
-                                              haptics.blocked();
-                                              return;
-                                            }
-                                            void handleTapPresentation(
-                                              product,
-                                              presentation,
-                                              1,
-                                              null,
-                                              offer.template,
-                                            );
-                                          }}
-                                          className={`press-response flex min-h-11 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left transition ${
-                                            offer.canFulfill
-                                              ? "border-warning/40 bg-warning/10 hover:bg-warning/18"
-                                              : "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
-                                          }`}
-                                        >
-                                          <div className="flex min-w-0 items-center gap-2">
-                                            <Layers className="h-3.5 w-3.5 shrink-0 text-warning" />
-                                            <div className="min-w-0">
-                                              <p className="truncate text-xs font-bold text-warning">
+                              {/* Combos unificados (aliado y/o alimento de la casa) dentro de esta tarjeta */}
+                              {singleEntry.comboOffers.length > 0 && (
+                                <div className="space-y-1.5 border-t border-white/10 pt-2">
+                                  {singleEntry.comboOffers.map((offer) => {
+                                    const baseQty = Math.max(1, offer.template.baseQuantity ?? 1);
+                                    const canSellCombo = !disabled && offer.canFulfill;
+                                    const comboInCartQty =
+                                      comboQtyByKey.get(
+                                        `${presentation.id}:Combo: ${offer.template.name}`,
+                                      ) ?? 0;
+                                    const houseSummary =
+                                      offer.template.fixedRecipes && offer.template.fixedRecipes.length > 0
+                                        ? offer.template.fixedRecipes
+                                            .map((r) => `${r.displayQuantity} ${r.displayUnit} ${r.itemName ?? ""}`.trim())
+                                            .join(" + ")
+                                        : null;
+                                    return (
+                                      <button
+                                        key={`${presentation.id}:combo:${offer.template.id}`}
+                                        type="button"
+                                        disabled={!canSellCombo}
+                                        onClick={() => {
+                                          if (!canSellCombo) {
+                                            haptics.blocked();
+                                            return;
+                                          }
+                                          void handleTapPresentation(
+                                            product,
+                                            presentation,
+                                            1,
+                                            null,
+                                            offer.template,
+                                          );
+                                        }}
+                                        className={`press-response flex min-h-11 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left transition ${
+                                          !canSellCombo
+                                            ? "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
+                                            : comboInCartQty > 0
+                                              ? "border-warning bg-warning/20"
+                                              : "border-warning/40 bg-warning/10 hover:bg-warning/18"
+                                        }`}
+                                      >
+                                        <div className="flex min-w-0 items-center gap-2">
+                                          <Layers className="h-3.5 w-3.5 shrink-0 text-warning" />
+                                          <div className="min-w-0">
+                                            <p className="flex items-center gap-1.5 truncate text-xs font-bold text-warning">
+                                              <span className="rounded bg-warning/20 px-1 py-0.5 text-[9px] uppercase">
+                                                Combo
+                                              </span>
+                                              <span className="truncate">
                                                 {baseQty > 1 ? `${baseQty}× ` : ""}
                                                 {presentation.shortLabel ?? presentation.name} +{" "}
                                                 {offer.template.shortLabel || offer.template.name}
-                                              </p>
-                                              <p className="truncate text-[10px] text-muted-foreground">
-                                                {!offer.canFulfill
-                                                  ? offer.insufficientReason ?? "Stock insuficiente"
-                                                  : [
-                                                      `Descuenta ${product.name}`,
-                                                      offer.allyName ? `Aliado: ${offer.allyName}` : null,
-                                                      houseSummary ? `Casa: ${houseSummary}` : null,
-                                                    ]
-                                                      .filter(Boolean)
-                                                      .join(" · ")}
-                                              </p>
-                                            </div>
+                                              </span>
+                                              {comboInCartQty > 0 && (
+                                                <span className="rounded-full bg-warning px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
+                                                  ×{comboInCartQty}
+                                                </span>
+                                              )}
+                                            </p>
+                                            <p className="truncate text-[10px] text-muted-foreground">
+                                              {!canSellCombo
+                                                ? offer.insufficientReason ?? "Agotado"
+                                                : [
+                                                    `Descuenta ${product.name}`,
+                                                    offer.allyName ? `Aliado: ${offer.allyName}` : null,
+                                                    houseSummary ? `Casa: ${houseSummary}` : null,
+                                                  ]
+                                                    .filter(Boolean)
+                                                    .join(" · ")}
+                                            </p>
                                           </div>
-                                          <span className="shrink-0 text-xs font-bold tabular-nums text-warning">
-                                            {offer.canFulfill ? formatCOP(offer.finalPrice) : "Agotado"}
-                                          </span>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                );
-                              })()}
+                                        </div>
+                                        <span className="shrink-0 text-xs font-bold tabular-nums text-warning">
+                                          {canSellCombo ? formatCOP(offer.finalPrice) : "Agotado"}
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
                           );
                         })()
@@ -1850,29 +1906,21 @@ export function TablesPosView({
                             )}
                           </div>
 
-                          {/* Combos unificados por categoría o producto (aliado y/o alimento de la casa) */}
+                          {/* Combos unificados por categoría o producto dentro de esta tarjeta */}
                           {(() => {
                             const comboRows = entries.flatMap((entry) =>
-                              entry.availability.available
-                                ? getMatchingComboTemplatesForPresentation({
-                                    product,
-                                    presentation: entry.presentation,
-                                    comboTemplates: store.comboTemplates,
-                                    alliesById: alliesMap,
-                                    inventoryById: inventoryMap,
-                                    presentationMaxServings: entry.availability.maxServings,
-                                    isoDayOfWeek: isoDay,
-                                    currentTimeHHMM: hhmm,
-                                    currentDateYYYYMMDD: yyyymmdd,
-                                    autoHideClosedAllies: store.featureFlags.autoHideClosedAllies,
-                                  }).map((offer) => ({ entry, offer }))
-                                : [],
+                              entry.comboOffers.map((offer) => ({ entry, offer })),
                             );
                             if (comboRows.length === 0) return null;
                             return (
                               <div className="space-y-1.5 border-t border-white/10 pt-2">
                                 {comboRows.map(({ entry, offer }) => {
                                   const baseQty = Math.max(1, offer.template.baseQuantity ?? 1);
+                                  const canSellCombo = entry.availability.available && offer.canFulfill;
+                                  const comboInCartQty =
+                                    comboQtyByKey.get(
+                                      `${entry.presentation.id}:Combo: ${offer.template.name}`,
+                                    ) ?? 0;
                                   const houseSummary =
                                     offer.template.fixedRecipes && offer.template.fixedRecipes.length > 0
                                       ? offer.template.fixedRecipes
@@ -1883,9 +1931,9 @@ export function TablesPosView({
                                     <button
                                       key={`${entry.presentation.id}:combo:${offer.template.id}`}
                                       type="button"
-                                      disabled={!offer.canFulfill}
+                                      disabled={!canSellCombo}
                                       onClick={() => {
-                                        if (!offer.canFulfill) {
+                                        if (!canSellCombo) {
                                           haptics.blocked();
                                           return;
                                         }
@@ -1898,22 +1946,34 @@ export function TablesPosView({
                                         );
                                       }}
                                       className={`press-response flex min-h-11 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left transition ${
-                                        offer.canFulfill
-                                          ? "border-warning/40 bg-warning/10 hover:bg-warning/18"
-                                          : "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
+                                        !canSellCombo
+                                          ? "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
+                                          : comboInCartQty > 0
+                                            ? "border-warning bg-warning/20"
+                                            : "border-warning/40 bg-warning/10 hover:bg-warning/18"
                                       }`}
                                     >
                                       <div className="flex min-w-0 items-center gap-2">
                                         <Layers className="h-3.5 w-3.5 shrink-0 text-warning" />
                                         <div className="min-w-0">
-                                          <p className="truncate text-xs font-bold text-warning">
-                                            {baseQty > 1 ? `${baseQty}× ` : ""}
-                                            {entry.presentation.shortLabel ?? entry.presentation.name} +{" "}
-                                            {offer.template.shortLabel || offer.template.name}
+                                          <p className="flex items-center gap-1.5 truncate text-xs font-bold text-warning">
+                                            <span className="rounded bg-warning/20 px-1 py-0.5 text-[9px] uppercase">
+                                              Combo
+                                            </span>
+                                            <span className="truncate">
+                                              {baseQty > 1 ? `${baseQty}× ` : ""}
+                                              {entry.presentation.shortLabel ?? entry.presentation.name} +{" "}
+                                              {offer.template.shortLabel || offer.template.name}
+                                            </span>
+                                            {comboInCartQty > 0 && (
+                                              <span className="rounded-full bg-warning px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
+                                                ×{comboInCartQty}
+                                              </span>
+                                            )}
                                           </p>
                                           <p className="truncate text-[10px] text-muted-foreground">
-                                            {!offer.canFulfill
-                                              ? offer.insufficientReason ?? "Stock insuficiente"
+                                            {!canSellCombo
+                                              ? offer.insufficientReason ?? "Agotado"
                                               : [
                                                   `Descuenta ${product.name}`,
                                                   offer.allyName ? `Aliado: ${offer.allyName}` : null,
@@ -1925,7 +1985,7 @@ export function TablesPosView({
                                         </div>
                                       </div>
                                       <span className="shrink-0 text-xs font-bold tabular-nums text-warning">
-                                        {offer.canFulfill ? formatCOP(offer.finalPrice) : "Agotado"}
+                                        {canSellCombo ? formatCOP(offer.finalPrice) : "Agotado"}
                                       </span>
                                     </button>
                                   );

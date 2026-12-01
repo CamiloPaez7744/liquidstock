@@ -10,12 +10,17 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { ComboTemplate, DisplayUnit, PresentationGroup } from "@liquistock/domain";
+import {
+  isAllyOpenAt,
+  type ComboTemplate,
+  type DisplayUnit,
+  type PresentationGroup,
+} from "@liquistock/domain";
 import { apiFetch } from "../../infrastructure/api/api-client.js";
 import type { useLiquiStock } from "../../infrastructure/sync/useLiquiStock.js";
 import { useFeedback } from "../../shared/components/FeedbackProvider.js";
 import { ProductVisualAvatar } from "../../shared/components/ProductTypeIcon.js";
-import { formatCOP } from "../../shared/lib/format.js";
+import { formatCOP, getCurrentIsoDayAndTime } from "../../shared/lib/format.js";
 import { haptics } from "../../shared/lib/haptics.js";
 import { NewComboModal } from "../settings/NewComboModal.js";
 
@@ -200,6 +205,55 @@ export function CentralizedCombosTab({
     companionType !== "house" && allyId
       ? (store.allies.find((a) => a.id === allyId)?.name ?? null)
       : null;
+
+  const { isoDay, hhmm, yyyymmdd } = getCurrentIsoDayAndTime(store.branch?.timezone);
+
+  const getMatchingProductsForRule = (
+    sType: "category" | "product",
+    tId: string,
+    pGroup: PresentationGroup,
+  ) => {
+    const scopeProducts = store.menuProducts.filter((p) =>
+      sType === "category" ? p.categoryId === tId : p.id === tId,
+    );
+    return scopeProducts.filter((prod) =>
+      store.presentations.some(
+        (pr) => pr.menuProductId === prod.id && pr.presentationGroup === pGroup,
+      ),
+    );
+  };
+
+  const availableGroupsInTarget = useMemo(() => {
+    const scopeProducts = store.menuProducts.filter((p) =>
+      scopeType === "category" ? p.categoryId === effectiveTargetId : p.id === effectiveTargetId,
+    );
+    const counts = new Map<PresentationGroup, number>();
+    for (const prod of scopeProducts) {
+      const seen = new Set<PresentationGroup>();
+      for (const pr of store.presentations) {
+        if (pr.menuProductId === prod.id && !seen.has(pr.presentationGroup)) {
+          seen.add(pr.presentationGroup);
+          counts.set(pr.presentationGroup, (counts.get(pr.presentationGroup) ?? 0) + 1);
+        }
+      }
+    }
+    return Array.from(counts.entries());
+  }, [store.menuProducts, store.presentations, scopeType, effectiveTargetId]);
+
+  const draftMatchingProducts = useMemo(
+    () => getMatchingProductsForRule(scopeType, effectiveTargetId, presGroup),
+    [store.menuProducts, store.presentations, scopeType, effectiveTargetId, presGroup],
+  );
+
+  const selectedAllyObj =
+    companionType !== "house" && allyId
+      ? (store.allies.find((a) => a.id === allyId) ?? null)
+      : null;
+  const selectedAllyClosedNow = Boolean(
+    selectedAllyObj &&
+      store.featureFlags.autoHideClosedAllies &&
+      !isAllyOpenAt(selectedAllyObj, isoDay, hhmm, yyyymmdd),
+  );
 
   const validHouseRecipes =
     companionType === "ally"
@@ -620,29 +674,60 @@ export function CentralizedCombosTab({
               />
             </div>
 
-            {comboName.trim() && (
-              <div className="rounded-xl border border-primary/25 bg-primary/8 px-3 py-2 text-[11px] text-foreground">
-                <strong className="text-primary">En el POS:</strong> aparecerá dentro de{" "}
-                <strong>
-                  {scopeType === "category"
-                    ? `cada producto de ${effectiveTargetName}`
-                    : effectiveTargetName}
+            {/* Diagnóstico en vivo: en qué tarjetas exactas del POS aparecerá */}
+            {draftMatchingProducts.length > 0 ? (
+              <div className="rounded-xl border border-success/30 bg-success/10 px-3 py-2 text-[11px] text-foreground">
+                <strong className="text-success">
+                  Aparecerá dentro de {draftMatchingProducts.length} tarjeta
+                  {draftMatchingProducts.length === 1 ? "" : "s"} en el POS:
                 </strong>{" "}
-                como{" "}
-                <strong className="text-warning">
-                  {Number(baseQuantity) > 1 ? `${baseQuantity}× ` : ""}
-                  {presGroup} + {shortLabel.trim() || comboName.trim()}
-                </strong>{" "}
-                ·{" "}
-                <strong>
-                  {pricingMode === "fixed_price"
-                    ? formatCOP(Number(priceValue) || 0)
-                    : `Bebida + ${formatCOP(Number(priceValue) || 0)}`}
-                </strong>
-                {effectiveAllyName ? ` · Aliado: ${effectiveAllyName}` : ""}
-                {validHouseRecipes.length > 0
-                  ? ` · Descuenta bebida + ${validHouseRecipes.length} insumo(s) de la casa`
-                  : ""}
+                {draftMatchingProducts
+                  .slice(0, 6)
+                  .map((p) => p.name)
+                  .join(", ")}
+                {draftMatchingProducts.length > 6 ? ` y ${draftMatchingProducts.length - 6} más` : ""}
+                {comboName.trim() ? (
+                  <>
+                    {" "}
+                    → botón{" "}
+                    <strong className="text-warning">
+                      {Number(baseQuantity) > 1 ? `${baseQuantity}× ` : ""}
+                      {presGroup} + {shortLabel.trim() || comboName.trim()}
+                    </strong>{" "}
+                    (
+                    {pricingMode === "fixed_price"
+                      ? formatCOP(Number(priceValue) || 0)
+                      : `Bebida + ${formatCOP(Number(priceValue) || 0)}`}
+                    )
+                  </>
+                ) : null}
+              </div>
+            ) : (
+              <div className="space-y-1.5 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-[11px] text-warning">
+                <p className="font-bold">
+                  Atención: ningún producto en «{effectiveTargetName}» tiene presentación de tipo «{presGroup}».
+                </p>
+                {availableGroupsInTarget.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-muted-foreground">Presentaciones disponibles aquí:</span>
+                    {availableGroupsInTarget.map(([grp, cnt]) => (
+                      <button
+                        key={grp}
+                        type="button"
+                        onClick={() => setPresGroup(grp)}
+                        className="rounded-lg bg-warning/20 px-2 py-0.5 font-bold capitalize text-warning hover:bg-warning/30"
+                      >
+                        Usar {grp} ({cnt})
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {selectedAllyClosedNow && selectedAllyObj && (
+              <div className="rounded-xl border border-warning/35 bg-warning/10 px-3 py-2 text-[11px] text-warning">
+                Nota: el aliado <strong>{selectedAllyObj.name}</strong> está cerrado en este horario (se ocultará en el POS automáticamente hasta que abra).
               </div>
             )}
 
@@ -692,9 +777,20 @@ export function CentralizedCombosTab({
                 ct.scopeType === "category"
                   ? (store.categories.find((c) => c.id === ct.targetId)?.name ?? "Categoría")
                   : (store.menuProducts.find((p) => p.id === ct.targetId)?.name ?? "Producto");
-              const ctAllyName = ct.allyId
-                ? (store.allies.find((a) => a.id === ct.allyId)?.name ?? null)
+              const ctAlly = ct.allyId
+                ? (store.allies.find((a) => a.id === ct.allyId) ?? null)
                 : null;
+              const ctAllyName = ctAlly?.name ?? null;
+              const ctAllyClosedNow = Boolean(
+                ctAlly &&
+                  store.featureFlags.autoHideClosedAllies &&
+                  !isAllyOpenAt(ctAlly, isoDay, hhmm, yyyymmdd),
+              );
+              const matchedProds = getMatchingProductsForRule(
+                ct.scopeType,
+                ct.targetId,
+                ct.presentationGroup,
+              );
               const qty = Math.max(1, ct.baseQuantity ?? 1);
               const houseItems = ct.fixedRecipes ?? [];
               return (
@@ -720,6 +816,25 @@ export function CentralizedCombosTab({
                         {ct.scopeType === "category" ? `Cat: ${targetName}` : targetName}
                       </span>
                     </div>
+
+                    <p className="text-[11px] text-muted-foreground">
+                      {matchedProds.length > 0 ? (
+                        <span className="text-success">
+                          Visible en {matchedProds.length} tarjeta
+                          {matchedProds.length === 1 ? "" : "s"} del POS (
+                          {matchedProds
+                            .slice(0, 3)
+                            .map((p) => p.name)
+                            .join(", ")}
+                          {matchedProds.length > 3 ? "…" : ""})
+                        </span>
+                      ) : (
+                        <span className="text-warning">
+                          Sin productos con presentación «{ct.presentationGroup}» en esta selección
+                        </span>
+                      )}
+                      {ctAllyClosedNow ? " · Aliado cerrado ahora" : ""}
+                    </p>
 
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                       {ctAllyName && (
