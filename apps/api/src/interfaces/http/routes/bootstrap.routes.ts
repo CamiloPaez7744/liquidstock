@@ -128,7 +128,7 @@ export async function registerBootstrapRoutes(app: FastifyInstance) {
          FROM product_presentations pp
          JOIN menu_products mp ON mp.id = pp.menu_product_id
          WHERE pp.branch_id = $1 AND pp.is_active = true AND mp.is_active = true
-         ORDER BY pp.sort_order ASC, pp.sale_price ASC`,
+         ORDER BY pp.sort_order ASC, pp.created_at ASC`,
         [branchId],
       ),
       db.query(

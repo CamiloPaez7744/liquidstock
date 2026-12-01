@@ -2053,5 +2053,43 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
     expect(
       (postDeleteBoot.json().inventoryItems as Array<{ id: string }>).some((i) => i.id === empanadaId),
     ).toBe(false);
+
+    // 14) Admin Catalog Organizer (reorder categories & products -> verified in bootstrap order)
+    const catsBefore = postDeleteBoot.json().categories as Array<{ id: string }>;
+    const prodsBefore = postDeleteBoot.json().menuProducts as Array<{ id: string; categoryId: string }>;
+    const reversedCatIds = [...catsBefore.map((c) => c.id)].reverse();
+
+    // Non-admin blocked (403)
+    const waiterOrderBlocked = await app.inject({
+      method: "PUT",
+      url: `/api/v1/branches/${branchId}/catalog/order`,
+      headers: authHeader(waiterToken),
+      payload: { categoryIds: reversedCatIds },
+    });
+    expect(waiterOrderBlocked.statusCode).toBe(403);
+
+    // Admin saves exact custom order
+    const adminOrderRes = await app.inject({
+      method: "PUT",
+      url: `/api/v1/branches/${branchId}/catalog/order`,
+      headers: authHeader(adminToken),
+      payload: {
+        categoryIds: reversedCatIds,
+        products: prodsBefore.map((p, idx) => ({
+          id: p.id,
+          categoryId: p.categoryId,
+          sortOrder: prodsBefore.length - idx,
+        })),
+      },
+    });
+    expect(adminOrderRes.statusCode).toBe(200);
+
+    const postOrderBoot = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    const catsAfter = (postOrderBoot.json().categories as Array<{ id: string }>).map((c) => c.id);
+    expect(catsAfter).toEqual(reversedCatIds);
   });
 });

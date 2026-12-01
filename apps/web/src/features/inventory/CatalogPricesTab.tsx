@@ -1,5 +1,20 @@
 import { useMemo, useState } from "react";
-import { Eye, EyeOff, ImagePlus, Pencil, Plus, Save, Search, Tag, Trash2, X } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Eye,
+  EyeOff,
+  GripVertical,
+  ImagePlus,
+  Pencil,
+  Plus,
+  Save,
+  Search,
+  Tag,
+  Trash2,
+  X,
+} from "lucide-react";
 import type {
   DisplayUnit,
   MenuProduct,
@@ -28,6 +43,16 @@ interface PresEditDraft {
   fixedLossBase: string;
 }
 
+function moveArrayItem<T>(arr: T[], fromIdx: number, toIdx: number): T[] {
+  if (fromIdx < 0 || toIdx < 0 || fromIdx >= arr.length || toIdx >= arr.length || fromIdx === toIdx) {
+    return arr;
+  }
+  const copy = [...arr];
+  const [moved] = copy.splice(fromIdx, 1);
+  copy.splice(toIdx, 0, moved!);
+  return copy;
+}
+
 export function CatalogPricesTab({
   store,
   branchId,
@@ -42,6 +67,14 @@ export function CatalogPricesTab({
   const [selectedCatId, setSelectedCatId] = useState<string>("all");
   const [uploadingProductId, setUploadingProductId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  // Admin "Organizar Carta" mode (reorders categories, products inside categories, and presentations -> 1:1 in POS)
+  const [organizeMode, setOrganizeMode] = useState(false);
+  const [catOrderDraft, setCatOrderDraft] = useState<string[]>([]);
+  const [prodOrderByCatDraft, setProdOrderByCatDraft] = useState<Record<string, string[]>>({});
+  const [presOrderByProdDraft, setPresOrderByProdDraft] = useState<Record<string, string[]>>({});
+  const [draggingCatId, setDraggingCatId] = useState<string | null>(null);
+  const [draggingProd, setDraggingProd] = useState<{ catId: string; prodId: string } | null>(null);
 
   // Admin full inline product/presentation editor
   const [editingProdId, setEditingProdId] = useState<string | null>(null);
@@ -62,16 +95,124 @@ export function CatalogPricesTab({
   const [newPresFoamPct, setNewPresFoamPct] = useState("5");
   const [newPresPurgeMl, setNewPresPurgeMl] = useState("20");
 
-  const standardProducts = useMemo(() => {
+  const sortedCategories = useMemo(
+    () =>
+      [...store.categories].sort(
+        (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.name.localeCompare(b.name, "es"),
+      ),
+    [store.categories],
+  );
+
+  const productsById = useMemo(
+    () => new Map(store.menuProducts.map((p) => [p.id, p])),
+    [store.menuProducts],
+  );
+
+  const presentationsById = useMemo(
+    () => new Map(store.presentations.map((p) => [p.id, p])),
+    [store.presentations],
+  );
+
+  const groupedProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return store.menuProducts.filter((p) => {
+    const filtered = store.menuProducts.filter((p) => {
       if (selectedCatId !== "all" && p.categoryId !== selectedCatId) return false;
       if (q && !p.name.toLowerCase().includes(q) && !(p.editionTag ?? "").toLowerCase().includes(q)) {
         return false;
       }
       return true;
     });
-  }, [store.menuProducts, search, selectedCatId]);
+
+    const byCat = new Map<string, MenuProduct[]>();
+    for (const p of filtered) {
+      const list = byCat.get(p.categoryId) ?? [];
+      list.push(p);
+      byCat.set(p.categoryId, list);
+    }
+    for (const [, list] of byCat) {
+      list.sort(
+        (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.name.localeCompare(b.name, "es"),
+      );
+    }
+
+    const sections: Array<{ categoryId: string; categoryName: string; products: MenuProduct[] }> = [];
+    for (const cat of sortedCategories) {
+      const list = byCat.get(cat.id);
+      if (list && list.length > 0) {
+        sections.push({ categoryId: cat.id, categoryName: cat.name, products: list });
+        byCat.delete(cat.id);
+      }
+    }
+    for (const [catId, list] of byCat.entries()) {
+      if (list.length > 0) {
+        sections.push({ categoryId: catId, categoryName: "Otros", products: list });
+      }
+    }
+    return sections;
+  }, [store.menuProducts, sortedCategories, search, selectedCatId]);
+
+  const enterOrganizeMode = () => {
+    haptics.tap();
+    setShowAddPres(false);
+    setEditingProdId(null);
+    const catIds = sortedCategories.map((c) => c.id);
+    const prodMap: Record<string, string[]> = {};
+    for (const catId of catIds) {
+      prodMap[catId] = store.menuProducts
+        .filter((p) => p.categoryId === catId)
+        .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.name.localeCompare(b.name, "es"))
+        .map((p) => p.id);
+    }
+    const presMap: Record<string, string[]> = {};
+    for (const prod of store.menuProducts) {
+      presMap[prod.id] = store.presentations
+        .filter((pr) => pr.menuProductId === prod.id)
+        .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
+        .map((pr) => pr.id);
+    }
+    setCatOrderDraft(catIds);
+    setProdOrderByCatDraft(prodMap);
+    setPresOrderByProdDraft(presMap);
+    setOrganizeMode(true);
+  };
+
+  const handleSaveCatalogOrder = () => {
+    const productsPayload: Array<{ id: string; categoryId: string; sortOrder: number }> = [];
+    for (const catId of catOrderDraft) {
+      const prodIds = prodOrderByCatDraft[catId] ?? [];
+      prodIds.forEach((prodId, idx) => {
+        productsPayload.push({ id: prodId, categoryId: catId, sortOrder: idx + 1 });
+      });
+    }
+    const presentationsPayload: Array<{ id: string; sortOrder: number }> = [];
+    for (const [, presIds] of Object.entries(presOrderByProdDraft)) {
+      presIds.forEach((presId, idx) => {
+        presentationsPayload.push({ id: presId, sortOrder: idx + 1 });
+      });
+    }
+
+    void runAction("Orden de la carta guardado · El POS ya muestra este mismo orden por categorías.", async () => {
+      await apiFetch(`/api/v1/branches/${branchId}/catalog/order`, {
+        method: "PUT",
+        body: JSON.stringify({
+          categoryIds: catOrderDraft,
+          products: productsPayload,
+          presentations: presentationsPayload,
+        }),
+      });
+      setOrganizeMode(false);
+    });
+  };
+
+  const moveProductToCategory = (fromCatId: string, prodId: string, toCatId: string) => {
+    if (fromCatId === toCatId) return;
+    haptics.tap();
+    setProdOrderByCatDraft((prev) => ({
+      ...prev,
+      [fromCatId]: (prev[fromCatId] ?? []).filter((id) => id !== prodId),
+      [toCatId]: [...(prev[toCatId] ?? []), prodId],
+    }));
+  };
 
   const effectivePresProductId = newPresProductId || store.menuProducts[0]?.id || "";
   const effectivePresInvId = newPresInvId || store.inventoryItems[0]?.id || "";
@@ -239,549 +380,841 @@ export function CatalogPricesTab({
         <div>
           <h3 className="font-display text-base font-bold">Carta, Precios y Fotos del POS</h3>
           <p className="text-xs text-muted-foreground">
-            Edita precios al salir del campo, o usa <strong>Editar</strong> (Admin) para cambiar nombre, categoría, recetas o eliminar.
+            {organizeMode
+              ? "Arrastra o usa ↑ ↓ para definir el orden exacto de categorías, productos y presentaciones tal como aparecerá en el POS."
+              : "Agrupado por categorías en el mismo orden del POS. Edita precios al instante o usa Organizar Carta."}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            haptics.tap();
-            setShowAddPres((v) => !v);
-          }}
-          className="press-response flex min-h-10 items-center gap-1.5 rounded-xl bg-primary px-3.5 text-xs font-bold text-primary-foreground"
-        >
-          {showAddPres ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
-          {showAddPres ? "Cerrar formulario" : "Añadir Presentación"}
-        </button>
-      </div>
 
-      {showAddPres && (
-        <div className="solid-card space-y-3 rounded-2xl border-primary/30 p-4">
-          <p className="flex items-center gap-1.5 text-sm font-bold text-primary">
-            <Plus className="h-4 w-4" />
-            Nueva Presentación en Producto Existente (ej. Jarra 1.5L, Jirafa 3L, Shot 2oz)
-          </p>
-          <div className="grid gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
-            <select
-              value={effectivePresProductId}
-              onChange={(e) => setNewPresProductId(e.target.value)}
-              className="rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs"
+        <div className="flex flex-wrap items-center gap-2">
+          {isBranchAdmin && !organizeMode && (
+            <button
+              type="button"
+              onClick={enterOrganizeMode}
+              className="press-response flex min-h-10 items-center gap-1.5 rounded-xl border border-primary/40 bg-primary/15 px-3.5 text-xs font-bold text-primary"
             >
-              {store.menuProducts.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              placeholder="Nombre (ej. Jarra 1.5L)"
-              value={newPresName}
-              onChange={(e) => setNewPresName(e.target.value)}
-              className="rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs"
-            />
-            <select
-              value={newPresGroup}
-              onChange={(e) => setNewPresGroup(e.target.value as PresentationGroup)}
-              className="rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs"
-            >
-              <option value="vaso">vaso</option>
-              <option value="pinta">pinta</option>
-              <option value="jarra">jarra</option>
-              <option value="jirafa">jirafa</option>
-              <option value="shot">shot</option>
-              <option value="trago">trago</option>
-              <option value="coctel">coctel</option>
-              <option value="botella">botella</option>
-              <option value="lata">lata</option>
-              <option value="comida">comida</option>
-              <option value="otro">otro</option>
-            </select>
-            <input
-              type="number"
-              min={0}
-              placeholder="Precio COP"
-              value={newPresPrice}
-              onChange={(e) => setNewPresPrice(e.target.value)}
-              className="rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs font-bold tabular-nums"
-            />
-            <select
-              value={effectivePresInvId}
-              onChange={(e) => setNewPresInvId(e.target.value)}
-              className="rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs"
-            >
-              {store.inventoryItems.map((i) => (
-                <option key={i.id} value={i.id}>
-                  Insumo: {i.name}
-                </option>
-              ))}
-            </select>
-            <div className="flex gap-1.5">
-              <input
-                type="number"
-                step="0.5"
-                value={newPresQty}
-                onChange={(e) => setNewPresQty(e.target.value)}
-                className="w-16 rounded-xl border border-white/15 bg-background px-2 py-2 text-xs tabular-nums"
-              />
-              <select
-                value={newPresUnit}
-                onChange={(e) => setNewPresUnit(e.target.value as DisplayUnit)}
-                className="flex-1 rounded-xl border border-white/15 bg-background px-2 py-2 text-xs"
+              <ArrowUpDown className="h-4 w-4" />
+              Organizar Carta
+            </button>
+          )}
+          {organizeMode ? (
+            <>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setOrganizeMode(false)}
+                className="press-response flex min-h-10 items-center gap-1.5 rounded-xl bg-secondary px-3.5 text-xs font-bold text-muted-foreground"
               >
-                <option value="ml">ml</option>
-                <option value="L">L</option>
-                <option value="oz">oz</option>
-                <option value="g">g</option>
-                <option value="kg">kg</option>
-                <option value="unit">und</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            {selectedPresSupportsFoam && (
-              <>
-                <label className="flex items-center gap-1.5">
-                  <span className="text-muted-foreground">% Espuma:</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={50}
-                    value={newPresFoamPct}
-                    onChange={(e) => setNewPresFoamPct(e.target.value)}
-                    className="w-16 rounded-lg border border-white/15 bg-background px-2 py-1.5 tabular-nums"
-                  />
-                </label>
-                <label className="flex items-center gap-1.5">
-                  <span className="text-muted-foreground">Purga fija (ml):</span>
-                  <input
-                    type="number"
-                    min={0}
-                    value={newPresPurgeMl}
-                    onChange={(e) => setNewPresPurgeMl(e.target.value)}
-                    className="w-16 rounded-lg border border-white/15 bg-background px-2 py-1.5 tabular-nums"
-                  />
-                </label>
-              </>
-            )}
+                <X className="h-4 w-4" />
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleSaveCatalogOrder}
+                className="press-response flex min-h-10 items-center gap-1.5 rounded-xl bg-success px-4 text-xs font-bold text-primary-foreground disabled:opacity-50"
+              >
+                <Save className="h-4 w-4" />
+                {saving ? "Guardando..." : "Guardar Orden en POS"}
+              </button>
+            </>
+          ) : (
             <button
               type="button"
-              disabled={saving || !effectivePresProductId || !newPresName.trim()}
-              onClick={handleCreatePresentation}
-              className="press-response ml-auto rounded-xl bg-primary px-4 py-2 font-bold text-primary-foreground disabled:opacity-50"
+              onClick={() => {
+                haptics.tap();
+                setShowAddPres((v) => !v);
+              }}
+              className="press-response flex min-h-10 items-center gap-1.5 rounded-xl bg-primary px-3.5 text-xs font-bold text-primary-foreground"
             >
-              Guardar Presentación
+              {showAddPres ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
+              {showAddPres ? "Cerrar formulario" : "Añadir Presentación"}
             </button>
-          </div>
-        </div>
-      )}
-
-      {/* Búsqueda y filtro por categoría */}
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-52 flex-1 sm:max-w-xs">
-          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
-          <input
-            type="search"
-            placeholder="Buscar producto en carta..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-full rounded-xl border border-white/15 bg-card py-2 pl-9 pr-3 text-xs"
-          />
-        </div>
-        <div className="no-scrollbar flex max-w-full gap-1 overflow-x-auto">
-          <button
-            type="button"
-            onClick={() => setSelectedCatId("all")}
-            className={`press-response shrink-0 rounded-xl px-2.5 py-1.5 text-[11px] font-bold ${
-              selectedCatId === "all"
-                ? "bg-primary text-primary-foreground"
-                : "bg-secondary/70 text-muted-foreground hover:text-foreground"
-            }`}
-          >
-            Todas ({store.menuProducts.length})
-          </button>
-          {store.categories.map((cat) => (
-            <button
-              key={cat.id}
-              type="button"
-              onClick={() => setSelectedCatId(cat.id)}
-              className={`press-response shrink-0 rounded-xl px-2.5 py-1.5 text-[11px] font-bold ${
-                selectedCatId === cat.id
-                  ? "bg-primary text-primary-foreground"
-                  : "bg-secondary/70 text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {cat.name}
-            </button>
-          ))}
+          )}
         </div>
       </div>
 
-      {standardProducts.length === 0 ? (
-        <div className="solid-card rounded-2xl p-8 text-center text-xs text-muted-foreground">
-          No hay productos que coincidan con este filtro.
-        </div>
-      ) : (
-        <div className="grid gap-3 md:grid-cols-2">
-          {standardProducts.map((prod) => {
-            const presList = store.presentations.filter((p) => p.menuProductId === prod.id);
-            const catName = store.categories.find((c) => c.id === prod.categoryId)?.name ?? "";
-            const isEditingThis = editingProdId === prod.id;
+      {/* MODO ORGANIZAR CARTA (solo Administrador) */}
+      {organizeMode && isBranchAdmin ? (
+        <div className="space-y-4">
+          {catOrderDraft.map((catId, catIdx) => {
+            const cat = store.categories.find((c) => c.id === catId);
+            if (!cat) return null;
+            const prodIds = prodOrderByCatDraft[catId] ?? [];
             return (
-              <div
-                key={prod.id}
-                className={`solid-card rounded-2xl p-3.5 ${
-                  isEditingThis
-                    ? "border-primary/45 ring-1 ring-primary/30"
-                    : prod.isAvailable
-                      ? ""
-                      : "border-warning/35 opacity-85"
+              <section
+                key={catId}
+                draggable
+                onDragStart={() => setDraggingCatId(catId)}
+                onDragOver={(e) => {
+                  if (draggingCatId && draggingCatId !== catId) e.preventDefault();
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (!draggingCatId || draggingCatId === catId) return;
+                  const fromIdx = catOrderDraft.indexOf(draggingCatId);
+                  const toIdx = catOrderDraft.indexOf(catId);
+                  setCatOrderDraft((prev) => moveArrayItem(prev, fromIdx, toIdx));
+                  setDraggingCatId(null);
+                  haptics.tap();
+                }}
+                onDragEnd={() => setDraggingCatId(null)}
+                className={`solid-card space-y-2.5 rounded-2xl border-primary/30 p-4 ${
+                  draggingCatId === catId ? "opacity-60 ring-2 ring-primary" : ""
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <ProductVisualAvatar
-                      imageUrl={prod.imageUrl}
-                      name={prod.name}
-                      productKind={prod.productKind}
-                      allyId={prod.allyId}
-                      presentationGroup={presList[0]?.presentationGroup}
-                      size="sm"
-                    />
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <p className="truncate font-bold">{prod.name}</p>
-                        {prod.editionTag && (
-                          <span className="inline-flex items-center gap-0.5 rounded-full bg-accent/20 px-1.5 py-0.5 text-[9px] font-bold text-accent">
-                            <Tag className="h-2.5 w-2.5" />
-                            {prod.editionTag}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-muted-foreground">
-                        {catName}
-                        {prod.productKind !== "standard" ? ` · ${prod.productKind}` : ""}
-                      </p>
-                    </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                  <div className="flex items-center gap-2">
+                    <GripVertical className="h-4 w-4 cursor-grab text-muted-foreground" />
+                    <span className="flex h-6 min-w-6 items-center justify-center rounded-lg bg-primary/20 px-1.5 text-[11px] font-bold tabular-nums text-primary">
+                      #{catIdx + 1}
+                    </span>
+                    <h4 className="font-display text-sm font-bold text-foreground">{cat.name}</h4>
+                    <span className="text-[11px] text-muted-foreground">
+                      ({prodIds.length} producto{prodIds.length === 1 ? "" : "s"})
+                    </span>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    {isBranchAdmin && (
-                      <button
-                        type="button"
-                        disabled={saving}
-                        title={isEditingThis ? "Cerrar edición" : "Editar producto y presentaciones"}
-                        onClick={() => openEditProduct(prod, presList)}
-                        className={`press-response flex h-8 w-8 items-center justify-center rounded-xl ${
-                          isEditingThis
-                            ? "bg-primary text-primary-foreground"
-                            : "bg-secondary text-foreground hover:text-primary"
-                        }`}
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
-                    )}
+                  <div className="flex items-center gap-1">
                     <button
                       type="button"
-                      disabled={saving}
-                      title={prod.isAvailable ? "Ocultar del POS" : "Activar en POS"}
-                      onClick={() =>
-                        void runAction(
-                          prod.isAvailable ? `${prod.name} oculto del POS` : `${prod.name} visible en POS`,
-                          async () => {
-                            await apiFetch(`/api/v1/branches/${branchId}/products/${prod.id}`, {
-                              method: "PATCH",
-                              body: JSON.stringify({ isAvailable: !prod.isAvailable }),
-                            });
-                          },
-                        )
-                      }
-                      className={`press-response flex h-8 w-8 items-center justify-center rounded-xl ${
-                        prod.isAvailable
-                          ? "bg-success/15 text-success"
-                          : "bg-warning/20 text-warning"
-                      }`}
+                      disabled={catIdx === 0}
+                      title="Subir categoría"
+                      onClick={() => {
+                        haptics.tap();
+                        setCatOrderDraft((prev) => moveArrayItem(prev, catIdx, catIdx - 1));
+                      }}
+                      className="press-response flex h-8 w-8 items-center justify-center rounded-lg bg-secondary text-foreground disabled:opacity-30"
                     >
-                      {prod.isAvailable ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                      <ArrowUp className="h-4 w-4" />
                     </button>
-                    <label className="press-response flex cursor-pointer items-center gap-1 rounded-xl bg-secondary px-2 py-1.5 text-[11px] font-semibold text-primary">
-                      <ImagePlus className="h-3.5 w-3.5" />
-                      <span className="hidden sm:inline">
-                        {uploadingProductId === prod.id ? "..." : "Foto"}
-                      </span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) void handleUploadImage(prod.id, f);
-                        }}
-                      />
-                    </label>
-                    {isBranchAdmin && (
-                      <button
-                        type="button"
-                        disabled={saving}
-                        title="Eliminar producto (requiere contraseña de Administrador)"
-                        onClick={() => {
-                          haptics.tap();
-                          setDeletingProduct(prod);
-                        }}
-                        className="press-response flex h-8 w-8 items-center justify-center rounded-xl bg-destructive/15 text-destructive"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      disabled={catIdx === catOrderDraft.length - 1}
+                      title="Bajar categoría"
+                      onClick={() => {
+                        haptics.tap();
+                        setCatOrderDraft((prev) => moveArrayItem(prev, catIdx, catIdx + 1));
+                      }}
+                      className="press-response flex h-8 w-8 items-center justify-center rounded-lg bg-secondary text-foreground disabled:opacity-30"
+                    >
+                      <ArrowDown className="h-4 w-4" />
+                    </button>
                   </div>
                 </div>
 
-                {/* Editor completo en línea para el Administrador */}
-                {isEditingThis && isBranchAdmin ? (
-                  <div className="mt-3 space-y-3 border-t border-white/10 pt-3 text-xs">
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      <div>
-                        <label className="mb-1 block text-[11px] text-muted-foreground">
-                          Nombre en Carta POS
-                        </label>
-                        <input
-                          type="text"
-                          value={editProdName}
-                          onChange={(e) => setEditProdName(e.target.value)}
-                          className="w-full rounded-xl border border-white/15 bg-background px-2.5 py-1.5 font-bold"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-muted-foreground">
-                          Categoría
-                        </label>
-                        <select
-                          value={editProdCatId}
-                          onChange={(e) => setEditProdCatId(e.target.value)}
-                          className="w-full rounded-xl border border-white/15 bg-background px-2.5 py-1.5"
-                        >
-                          {store.categories.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="space-y-2">
-                      <p className="text-[11px] font-bold text-primary">
-                        Presentaciones, precios y receta
-                      </p>
-                      {editPresDrafts.map((d, idx) => (
+                {prodIds.length === 0 ? (
+                  <p className="rounded-xl border border-dashed border-white/10 p-3 text-center text-xs text-muted-foreground">
+                    Sin productos en esta categoría.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {prodIds.map((prodId, prodIdx) => {
+                      const prod = productsById.get(prodId);
+                      if (!prod) return null;
+                      const presIds = presOrderByProdDraft[prodId] ?? [];
+                      return (
                         <div
-                          key={d.id}
-                          className="space-y-1.5 rounded-xl border border-white/10 bg-background/60 p-2.5"
+                          key={prodId}
+                          draggable
+                          onDragStart={(e) => {
+                            e.stopPropagation();
+                            setDraggingProd({ catId, prodId });
+                          }}
+                          onDragOver={(e) => {
+                            if (draggingProd && draggingProd.catId === catId && draggingProd.prodId !== prodId) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (!draggingProd || draggingProd.catId !== catId || draggingProd.prodId === prodId) {
+                              return;
+                            }
+                            const fromIdx = prodIds.indexOf(draggingProd.prodId);
+                            const toIdx = prodIds.indexOf(prodId);
+                            setProdOrderByCatDraft((prev) => ({
+                              ...prev,
+                              [catId]: moveArrayItem(prev[catId] ?? [], fromIdx, toIdx),
+                            }));
+                            setDraggingProd(null);
+                            haptics.tap();
+                          }}
+                          onDragEnd={() => setDraggingProd(null)}
+                          className={`space-y-2 rounded-xl border border-white/10 bg-background/60 p-3 text-xs ${
+                            draggingProd?.prodId === prodId ? "opacity-60 ring-2 ring-primary" : ""
+                          }`}
                         >
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <input
-                              type="text"
-                              value={d.name}
-                              onChange={(e) =>
-                                setEditPresDrafts((prev) =>
-                                  prev.map((row, i) =>
-                                    i === idx ? { ...row, name: e.target.value } : row,
-                                  ),
-                                )
-                              }
-                              className="min-w-28 flex-1 rounded-lg border border-white/15 bg-card px-2 py-1 font-semibold"
-                            />
-                            <select
-                              value={d.presentationGroup}
-                              onChange={(e) =>
-                                setEditPresDrafts((prev) =>
-                                  prev.map((row, i) =>
-                                    i === idx
-                                      ? { ...row, presentationGroup: e.target.value as PresentationGroup }
-                                      : row,
-                                  ),
-                                )
-                              }
-                              className="rounded-lg border border-white/15 bg-card px-2 py-1"
-                            >
-                              <option value="vaso">vaso</option>
-                              <option value="pinta">pinta</option>
-                              <option value="jarra">jarra</option>
-                              <option value="jirafa">jirafa</option>
-                              <option value="shot">shot</option>
-                              <option value="trago">trago</option>
-                              <option value="coctel">coctel</option>
-                              <option value="botella">botella</option>
-                              <option value="lata">lata</option>
-                              <option value="combo">combo</option>
-                              <option value="comida">comida</option>
-                              <option value="otro">otro</option>
-                            </select>
-                            <input
-                              type="number"
-                              min={0}
-                              value={d.salePrice}
-                              onChange={(e) =>
-                                setEditPresDrafts((prev) =>
-                                  prev.map((row, i) =>
-                                    i === idx ? { ...row, salePrice: e.target.value } : row,
-                                  ),
-                                )
-                              }
-                              className="w-24 rounded-lg border border-white/15 bg-card px-2 py-1 text-right font-bold tabular-nums text-primary"
-                            />
-                            {editPresDrafts.length > 1 && (
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-muted-foreground" />
+                              <span className="text-[11px] font-bold tabular-nums text-muted-foreground">
+                                {prodIdx + 1}.
+                              </span>
+                              <span className="truncate font-bold text-foreground">{prod.name}</span>
+                              {!prod.isAvailable && (
+                                <span className="rounded bg-warning/20 px-1.5 py-0.5 text-[10px] font-bold text-warning">
+                                  Oculto
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <select
+                                value={catId}
+                                title="Mover a otra categoría"
+                                onChange={(e) => moveProductToCategory(catId, prodId, e.target.value)}
+                                className="rounded-lg border border-white/10 bg-card px-2 py-1 text-[11px] text-muted-foreground"
+                              >
+                                {catOrderDraft.map((targetCatId) => {
+                                  const targetCat = store.categories.find((c) => c.id === targetCatId);
+                                  if (!targetCat) return null;
+                                  return (
+                                    <option key={targetCatId} value={targetCatId}>
+                                      {targetCat.name}
+                                    </option>
+                                  );
+                                })}
+                              </select>
                               <button
                                 type="button"
-                                disabled={saving}
-                                title="Eliminar presentación"
-                                onClick={() => handleDeletePresentation(d.id, d.name)}
-                                className="flex h-7 w-7 items-center justify-center rounded-lg bg-destructive/15 text-destructive"
+                                disabled={prodIdx === 0}
+                                title="Subir producto"
+                                onClick={() => {
+                                  haptics.tap();
+                                  setProdOrderByCatDraft((prev) => ({
+                                    ...prev,
+                                    [catId]: moveArrayItem(prev[catId] ?? [], prodIdx, prodIdx - 1),
+                                  }));
+                                }}
+                                className="press-response flex h-7 w-7 items-center justify-center rounded-lg bg-secondary text-foreground disabled:opacity-30"
                               >
-                                <Trash2 className="h-3 w-3" />
+                                <ArrowUp className="h-3.5 w-3.5" />
                               </button>
-                            )}
+                              <button
+                                type="button"
+                                disabled={prodIdx === prodIds.length - 1}
+                                title="Bajar producto"
+                                onClick={() => {
+                                  haptics.tap();
+                                  setProdOrderByCatDraft((prev) => ({
+                                    ...prev,
+                                    [catId]: moveArrayItem(prev[catId] ?? [], prodIdx, prodIdx + 1),
+                                  }));
+                                }}
+                                className="press-response flex h-7 w-7 items-center justify-center rounded-lg bg-secondary text-foreground disabled:opacity-30"
+                              >
+                                <ArrowDown className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
                           </div>
 
-                          {d.inventoryItemId && (
-                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                              <span className="text-muted-foreground">Descuenta:</span>
-                              <input
-                                type="number"
-                                min={0.01}
-                                step="any"
-                                value={d.displayQuantity}
-                                onChange={(e) =>
-                                  setEditPresDrafts((prev) =>
-                                    prev.map((row, i) =>
-                                      i === idx ? { ...row, displayQuantity: e.target.value } : row,
-                                    ),
-                                  )
-                                }
-                                className="w-16 rounded-lg border border-white/10 bg-card px-1.5 py-1 tabular-nums"
-                              />
-                              <select
-                                value={d.displayUnit}
-                                onChange={(e) =>
-                                  setEditPresDrafts((prev) =>
-                                    prev.map((row, i) =>
-                                      i === idx
-                                        ? { ...row, displayUnit: e.target.value as DisplayUnit }
-                                        : row,
-                                    ),
-                                  )
-                                }
-                                className="rounded-lg border border-white/10 bg-card px-1.5 py-1"
-                              >
-                                <option value="ml">ml</option>
-                                <option value="L">L</option>
-                                <option value="oz">oz</option>
-                                <option value="g">g</option>
-                                <option value="kg">kg</option>
-                                <option value="unit">und</option>
-                              </select>
-                              <span className="text-muted-foreground">Espuma%:</span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={50}
-                                value={d.pourLossPercent}
-                                onChange={(e) =>
-                                  setEditPresDrafts((prev) =>
-                                    prev.map((row, i) =>
-                                      i === idx ? { ...row, pourLossPercent: e.target.value } : row,
-                                    ),
-                                  )
-                                }
-                                className="w-14 rounded-lg border border-white/10 bg-card px-1.5 py-1 tabular-nums"
-                              />
-                              <span className="text-muted-foreground">Purga:</span>
-                              <input
-                                type="number"
-                                min={0}
-                                value={d.fixedLossBase}
-                                onChange={(e) =>
-                                  setEditPresDrafts((prev) =>
-                                    prev.map((row, i) =>
-                                      i === idx ? { ...row, fixedLossBase: e.target.value } : row,
-                                    ),
-                                  )
-                                }
-                                className="w-14 rounded-lg border border-white/10 bg-card px-1.5 py-1 tabular-nums"
-                              />
+                          {/* Orden de presentaciones cuando el producto tiene 2+ */}
+                          {presIds.length > 1 && (
+                            <div className="flex flex-wrap items-center gap-1.5 pl-5">
+                              <span className="text-[10px] text-muted-foreground">Presentaciones:</span>
+                              {presIds.map((presId, pIdx) => {
+                                const pr = presentationsById.get(presId);
+                                if (!pr) return null;
+                                return (
+                                  <div
+                                    key={presId}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-card px-2 py-0.5 text-[11px]"
+                                  >
+                                    <span className="font-semibold">{pr.shortLabel ?? pr.name}</span>
+                                    <button
+                                      type="button"
+                                      disabled={pIdx === 0}
+                                      title="Mover a la izquierda"
+                                      onClick={() => {
+                                        haptics.tap();
+                                        setPresOrderByProdDraft((prev) => ({
+                                          ...prev,
+                                          [prodId]: moveArrayItem(prev[prodId] ?? [], pIdx, pIdx - 1),
+                                        }));
+                                      }}
+                                      className="text-muted-foreground hover:text-primary disabled:opacity-25"
+                                    >
+                                      ←
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={pIdx === presIds.length - 1}
+                                      title="Mover a la derecha"
+                                      onClick={() => {
+                                        haptics.tap();
+                                        setPresOrderByProdDraft((prev) => ({
+                                          ...prev,
+                                          [prodId]: moveArrayItem(prev[prodId] ?? [], pIdx, pIdx + 1),
+                                        }));
+                                      }}
+                                      className="text-muted-foreground hover:text-primary disabled:opacity-25"
+                                    >
+                                      →
+                                    </button>
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
                         </div>
-                      ))}
-                    </div>
-
-                    <div className="flex justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setEditingProdId(null)}
-                        className="rounded-xl bg-secondary px-3 py-1.5 font-bold text-muted-foreground"
-                      >
-                        Cancelar
-                      </button>
-                      <button
-                        type="button"
-                        disabled={saving || !editProdName.trim()}
-                        onClick={() => handleSaveProductEdits(prod, presList)}
-                        className="press-response flex items-center gap-1 rounded-xl bg-primary px-4 py-1.5 font-bold text-primary-foreground disabled:opacity-50"
-                      >
-                        <Save className="h-3.5 w-3.5" />
-                        Guardar Cambios
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="mt-3 space-y-1.5">
-                    {presList.map((pr) => (
-                      <div
-                        key={pr.id}
-                        className="flex items-center justify-between gap-2 rounded-xl bg-background/60 px-2.5 py-2 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <span className="font-semibold">{pr.name}</span>
-                          {pr.recipes[0] && (
-                            <span className="ml-1.5 text-[11px] text-muted-foreground">
-                              ({pr.recipes[0].displayQuantity} {pr.recipes[0].displayUnit}
-                              {pr.recipes[0].pourLossPercent > 0 || pr.recipes[0].fixedLossBase > 0
-                                ? ` · espuma ${pr.recipes[0].pourLossPercent}%${pr.recipes[0].fixedLossBase > 0 ? ` + ${pr.recipes[0].fixedLossBase}ml` : ""}`
-                                : ""}
-                              )
-                            </span>
-                          )}
-                        </div>
-                        <input
-                          key={`${pr.id}:${pr.salePrice}`}
-                          type="number"
-                          min={0}
-                          defaultValue={pr.salePrice}
-                          onBlur={(e) => {
-                            const v = Number(e.target.value);
-                            if (v >= 0 && v !== pr.salePrice) {
-                              void runAction(`Precio actualizado a ${formatCOP(v)}`, async () => {
-                                await apiFetch(
-                                  `/api/v1/branches/${branchId}/presentations/${pr.id}`,
-                                  {
-                                    method: "PATCH",
-                                    body: JSON.stringify({ salePrice: v }),
-                                  },
-                                );
-                              });
-                            }
-                          }}
-                          className="w-24 rounded-lg border border-white/10 bg-card px-2 py-1 text-right font-bold tabular-nums text-primary"
-                        />
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
-              </div>
+              </section>
             );
           })}
         </div>
+      ) : (
+        <>
+          {showAddPres && (
+            <div className="solid-card space-y-3 rounded-2xl border-primary/30 p-4">
+              <p className="flex items-center gap-1.5 text-sm font-bold text-primary">
+                <Plus className="h-4 w-4" />
+                Nueva Presentación en Producto Existente (ej. Jarra 1.5L, Jirafa 3L, Shot 2oz)
+              </p>
+              <div className="grid gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+                <select
+                  value={effectivePresProductId}
+                  onChange={(e) => setNewPresProductId(e.target.value)}
+                  className="rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs"
+                >
+                  {store.menuProducts.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  placeholder="Nombre (ej. Jarra 1.5L)"
+                  value={newPresName}
+                  onChange={(e) => setNewPresName(e.target.value)}
+                  className="rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs"
+                />
+                <select
+                  value={newPresGroup}
+                  onChange={(e) => setNewPresGroup(e.target.value as PresentationGroup)}
+                  className="rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs"
+                >
+                  <option value="vaso">vaso</option>
+                  <option value="pinta">pinta</option>
+                  <option value="jarra">jarra</option>
+                  <option value="jirafa">jirafa</option>
+                  <option value="shot">shot</option>
+                  <option value="trago">trago</option>
+                  <option value="coctel">coctel</option>
+                  <option value="botella">botella</option>
+                  <option value="lata">lata</option>
+                  <option value="comida">comida</option>
+                  <option value="otro">otro</option>
+                </select>
+                <input
+                  type="number"
+                  min={0}
+                  placeholder="Precio COP"
+                  value={newPresPrice}
+                  onChange={(e) => setNewPresPrice(e.target.value)}
+                  className="rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs font-bold tabular-nums"
+                />
+                <select
+                  value={effectivePresInvId}
+                  onChange={(e) => setNewPresInvId(e.target.value)}
+                  className="rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs"
+                >
+                  {store.inventoryItems.map((i) => (
+                    <option key={i.id} value={i.id}>
+                      Insumo: {i.name}
+                    </option>
+                  ))}
+                </select>
+                <div className="flex gap-1.5">
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={newPresQty}
+                    onChange={(e) => setNewPresQty(e.target.value)}
+                    className="w-16 rounded-xl border border-white/15 bg-background px-2 py-2 text-xs tabular-nums"
+                  />
+                  <select
+                    value={newPresUnit}
+                    onChange={(e) => setNewPresUnit(e.target.value as DisplayUnit)}
+                    className="flex-1 rounded-xl border border-white/15 bg-background px-2 py-2 text-xs"
+                  >
+                    <option value="ml">ml</option>
+                    <option value="L">L</option>
+                    <option value="oz">oz</option>
+                    <option value="g">g</option>
+                    <option value="kg">kg</option>
+                    <option value="unit">und</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                {selectedPresSupportsFoam && (
+                  <>
+                    <label className="flex items-center gap-1.5">
+                      <span className="text-muted-foreground">% Espuma:</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={50}
+                        value={newPresFoamPct}
+                        onChange={(e) => setNewPresFoamPct(e.target.value)}
+                        className="w-16 rounded-lg border border-white/15 bg-background px-2 py-1.5 tabular-nums"
+                      />
+                    </label>
+                    <label className="flex items-center gap-1.5">
+                      <span className="text-muted-foreground">Purga fija (ml):</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={newPresPurgeMl}
+                        onChange={(e) => setNewPresPurgeMl(e.target.value)}
+                        className="w-16 rounded-lg border border-white/15 bg-background px-2 py-1.5 tabular-nums"
+                      />
+                    </label>
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={saving || !effectivePresProductId || !newPresName.trim()}
+                  onClick={handleCreatePresentation}
+                  className="press-response ml-auto rounded-xl bg-primary px-4 py-2 font-bold text-primary-foreground disabled:opacity-50"
+                >
+                  Guardar Presentación
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Búsqueda y filtro por categoría */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-52 flex-1 sm:max-w-xs">
+              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
+              <input
+                type="search"
+                placeholder="Buscar producto en carta..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="w-full rounded-xl border border-white/15 bg-card py-2 pl-9 pr-3 text-xs"
+              />
+            </div>
+            <div className="no-scrollbar flex max-w-full gap-1 overflow-x-auto">
+              <button
+                type="button"
+                onClick={() => setSelectedCatId("all")}
+                className={`press-response shrink-0 rounded-xl px-2.5 py-1.5 text-[11px] font-bold ${
+                  selectedCatId === "all"
+                    ? "bg-primary text-primary-foreground"
+                    : "bg-secondary/70 text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                Todas ({store.menuProducts.length})
+              </button>
+              {sortedCategories.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setSelectedCatId(cat.id)}
+                  className={`press-response shrink-0 rounded-xl px-2.5 py-1.5 text-[11px] font-bold ${
+                    selectedCatId === cat.id
+                      ? "bg-primary text-primary-foreground"
+                      : "bg-secondary/70 text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {cat.name}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Carta agrupada por Categorías en el mismo orden del POS */}
+          {groupedProducts.length === 0 ? (
+            <div className="solid-card rounded-2xl p-8 text-center text-xs text-muted-foreground">
+              No hay productos que coincidan con este filtro.
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {groupedProducts.map((section) => (
+                <section key={section.categoryId} className="space-y-2.5">
+                  <div className="flex items-center gap-2">
+                    <h4 className="font-display text-xs font-bold uppercase tracking-wider text-primary">
+                      {section.categoryName}
+                    </h4>
+                    <span className="h-px flex-1 bg-white/10" />
+                    <span className="text-[10px] font-semibold tabular-nums text-muted-foreground">
+                      {section.products.length}
+                    </span>
+                  </div>
+
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {section.products.map((prod) => {
+                      const presList = store.presentations
+                        .filter((p) => p.menuProductId === prod.id)
+                        .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+                      const isEditingThis = editingProdId === prod.id;
+                      return (
+                        <div
+                          key={prod.id}
+                          className={`solid-card rounded-2xl p-3.5 ${
+                            isEditingThis
+                              ? "border-primary/45 ring-1 ring-primary/30"
+                              : prod.isAvailable
+                                ? ""
+                                : "border-warning/35 opacity-85"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-3">
+                              <ProductVisualAvatar
+                                imageUrl={prod.imageUrl}
+                                name={prod.name}
+                                productKind={prod.productKind}
+                                allyId={prod.allyId}
+                                presentationGroup={presList[0]?.presentationGroup}
+                                size="sm"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="truncate font-bold">{prod.name}</p>
+                                  {prod.editionTag && (
+                                    <span className="inline-flex items-center gap-0.5 rounded-full bg-accent/20 px-1.5 py-0.5 text-[9px] font-bold text-accent">
+                                      <Tag className="h-2.5 w-2.5" />
+                                      {prod.editionTag}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-muted-foreground">
+                                  {section.categoryName}
+                                  {prod.productKind !== "standard" ? ` · ${prod.productKind}` : ""}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {isBranchAdmin && (
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  title={isEditingThis ? "Cerrar edición" : "Editar producto y presentaciones"}
+                                  onClick={() => openEditProduct(prod, presList)}
+                                  className={`press-response flex h-8 w-8 items-center justify-center rounded-xl ${
+                                    isEditingThis
+                                      ? "bg-primary text-primary-foreground"
+                                      : "bg-secondary text-foreground hover:text-primary"
+                                  }`}
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={saving}
+                                title={prod.isAvailable ? "Ocultar del POS" : "Activar en POS"}
+                                onClick={() =>
+                                  void runAction(
+                                    prod.isAvailable ? `${prod.name} oculto del POS` : `${prod.name} visible en POS`,
+                                    async () => {
+                                      await apiFetch(`/api/v1/branches/${branchId}/products/${prod.id}`, {
+                                        method: "PATCH",
+                                        body: JSON.stringify({ isAvailable: !prod.isAvailable }),
+                                      });
+                                    },
+                                  )
+                                }
+                                className={`press-response flex h-8 w-8 items-center justify-center rounded-xl ${
+                                  prod.isAvailable
+                                    ? "bg-success/15 text-success"
+                                    : "bg-warning/20 text-warning"
+                                }`}
+                              >
+                                {prod.isAvailable ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                              </button>
+                              <label className="press-response flex cursor-pointer items-center gap-1 rounded-xl bg-secondary px-2 py-1.5 text-[11px] font-semibold text-primary">
+                                <ImagePlus className="h-3.5 w-3.5" />
+                                <span className="hidden sm:inline">
+                                  {uploadingProductId === prod.id ? "..." : "Foto"}
+                                </span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) void handleUploadImage(prod.id, f);
+                                  }}
+                                />
+                              </label>
+                              {isBranchAdmin && (
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  title="Eliminar producto (requiere contraseña de Administrador)"
+                                  onClick={() => {
+                                    haptics.tap();
+                                    setDeletingProduct(prod);
+                                  }}
+                                  className="press-response flex h-8 w-8 items-center justify-center rounded-xl bg-destructive/15 text-destructive"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {isEditingThis && isBranchAdmin ? (
+                            <div className="mt-3 space-y-3 border-t border-white/10 pt-3 text-xs">
+                              <div className="grid gap-2 sm:grid-cols-2">
+                                <div>
+                                  <label className="mb-1 block text-[11px] text-muted-foreground">
+                                    Nombre en Carta POS
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={editProdName}
+                                    onChange={(e) => setEditProdName(e.target.value)}
+                                    className="w-full rounded-xl border border-white/15 bg-background px-2.5 py-1.5 font-bold"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="mb-1 block text-[11px] text-muted-foreground">
+                                    Categoría
+                                  </label>
+                                  <select
+                                    value={editProdCatId}
+                                    onChange={(e) => setEditProdCatId(e.target.value)}
+                                    className="w-full rounded-xl border border-white/15 bg-background px-2.5 py-1.5"
+                                  >
+                                    {sortedCategories.map((c) => (
+                                      <option key={c.id} value={c.id}>
+                                        {c.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </div>
+
+                              <div className="space-y-2">
+                                <p className="text-[11px] font-bold text-primary">
+                                  Presentaciones, precios y receta
+                                </p>
+                                {editPresDrafts.map((d, idx) => (
+                                  <div
+                                    key={d.id}
+                                    className="space-y-1.5 rounded-xl border border-white/10 bg-background/60 p-2.5"
+                                  >
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <input
+                                        type="text"
+                                        value={d.name}
+                                        onChange={(e) =>
+                                          setEditPresDrafts((prev) =>
+                                            prev.map((row, i) =>
+                                              i === idx ? { ...row, name: e.target.value } : row,
+                                            ),
+                                          )
+                                        }
+                                        className="min-w-28 flex-1 rounded-lg border border-white/15 bg-card px-2 py-1 font-semibold"
+                                      />
+                                      <select
+                                        value={d.presentationGroup}
+                                        onChange={(e) =>
+                                          setEditPresDrafts((prev) =>
+                                            prev.map((row, i) =>
+                                              i === idx
+                                                ? { ...row, presentationGroup: e.target.value as PresentationGroup }
+                                                : row,
+                                            ),
+                                          )
+                                        }
+                                        className="rounded-lg border border-white/15 bg-card px-2 py-1"
+                                      >
+                                        <option value="vaso">vaso</option>
+                                        <option value="pinta">pinta</option>
+                                        <option value="jarra">jarra</option>
+                                        <option value="jirafa">jirafa</option>
+                                        <option value="shot">shot</option>
+                                        <option value="trago">trago</option>
+                                        <option value="coctel">coctel</option>
+                                        <option value="botella">botella</option>
+                                        <option value="lata">lata</option>
+                                        <option value="combo">combo</option>
+                                        <option value="comida">comida</option>
+                                        <option value="otro">otro</option>
+                                      </select>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        value={d.salePrice}
+                                        onChange={(e) =>
+                                          setEditPresDrafts((prev) =>
+                                            prev.map((row, i) =>
+                                              i === idx ? { ...row, salePrice: e.target.value } : row,
+                                            ),
+                                          )
+                                        }
+                                        className="w-24 rounded-lg border border-white/15 bg-card px-2 py-1 text-right font-bold tabular-nums text-primary"
+                                      />
+                                      {editPresDrafts.length > 1 && (
+                                        <button
+                                          type="button"
+                                          disabled={saving}
+                                          title="Eliminar presentación"
+                                          onClick={() => handleDeletePresentation(d.id, d.name)}
+                                          className="flex h-7 w-7 items-center justify-center rounded-lg bg-destructive/15 text-destructive"
+                                        >
+                                          <Trash2 className="h-3 w-3" />
+                                        </button>
+                                      )}
+                                    </div>
+
+                                    {d.inventoryItemId && (
+                                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                        <span className="text-muted-foreground">Descuenta:</span>
+                                        <input
+                                          type="number"
+                                          min={0.01}
+                                          step="any"
+                                          value={d.displayQuantity}
+                                          onChange={(e) =>
+                                            setEditPresDrafts((prev) =>
+                                              prev.map((row, i) =>
+                                                i === idx ? { ...row, displayQuantity: e.target.value } : row,
+                                              ),
+                                            )
+                                          }
+                                          className="w-16 rounded-lg border border-white/10 bg-card px-1.5 py-1 tabular-nums"
+                                        />
+                                        <select
+                                          value={d.displayUnit}
+                                          onChange={(e) =>
+                                            setEditPresDrafts((prev) =>
+                                              prev.map((row, i) =>
+                                                i === idx
+                                                  ? { ...row, displayUnit: e.target.value as DisplayUnit }
+                                                  : row,
+                                              ),
+                                            )
+                                          }
+                                          className="rounded-lg border border-white/10 bg-card px-1.5 py-1"
+                                        >
+                                          <option value="ml">ml</option>
+                                          <option value="L">L</option>
+                                          <option value="oz">oz</option>
+                                          <option value="g">g</option>
+                                          <option value="kg">kg</option>
+                                          <option value="unit">und</option>
+                                        </select>
+                                        <span className="text-muted-foreground">Espuma%:</span>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={50}
+                                          value={d.pourLossPercent}
+                                          onChange={(e) =>
+                                            setEditPresDrafts((prev) =>
+                                              prev.map((row, i) =>
+                                                i === idx ? { ...row, pourLossPercent: e.target.value } : row,
+                                              ),
+                                            )
+                                          }
+                                          className="w-14 rounded-lg border border-white/10 bg-card px-1.5 py-1 tabular-nums"
+                                        />
+                                        <span className="text-muted-foreground">Purga:</span>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          value={d.fixedLossBase}
+                                          onChange={(e) =>
+                                            setEditPresDrafts((prev) =>
+                                              prev.map((row, i) =>
+                                                i === idx ? { ...row, fixedLossBase: e.target.value } : row,
+                                              ),
+                                            )
+                                          }
+                                          className="w-14 rounded-lg border border-white/10 bg-card px-1.5 py-1 tabular-nums"
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+
+                              <div className="flex justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingProdId(null)}
+                                  className="rounded-xl bg-secondary px-3 py-1.5 font-bold text-muted-foreground"
+                                >
+                                  Cancelar
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={saving || !editProdName.trim()}
+                                  onClick={() => handleSaveProductEdits(prod, presList)}
+                                  className="press-response flex items-center gap-1 rounded-xl bg-primary px-4 py-1.5 font-bold text-primary-foreground disabled:opacity-50"
+                                >
+                                  <Save className="h-3.5 w-3.5" />
+                                  Guardar Cambios
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="mt-3 space-y-1.5">
+                              {presList.map((pr) => (
+                                <div
+                                  key={pr.id}
+                                  className="flex items-center justify-between gap-2 rounded-xl bg-background/60 px-2.5 py-2 text-xs"
+                                >
+                                  <div className="min-w-0">
+                                    <span className="font-semibold">{pr.name}</span>
+                                    {pr.recipes[0] && (
+                                      <span className="ml-1.5 text-[11px] text-muted-foreground">
+                                        ({pr.recipes[0].displayQuantity} {pr.recipes[0].displayUnit}
+                                        {pr.recipes[0].pourLossPercent > 0 || pr.recipes[0].fixedLossBase > 0
+                                          ? ` · espuma ${pr.recipes[0].pourLossPercent}%${pr.recipes[0].fixedLossBase > 0 ? ` + ${pr.recipes[0].fixedLossBase}ml` : ""}`
+                                          : ""}
+                                        )
+                                      </span>
+                                    )}
+                                  </div>
+                                  <input
+                                    key={`${pr.id}:${pr.salePrice}`}
+                                    type="number"
+                                    min={0}
+                                    defaultValue={pr.salePrice}
+                                    onBlur={(e) => {
+                                      const v = Number(e.target.value);
+                                      if (v >= 0 && v !== pr.salePrice) {
+                                        void runAction(`Precio actualizado a ${formatCOP(v)}`, async () => {
+                                          await apiFetch(
+                                            `/api/v1/branches/${branchId}/presentations/${pr.id}`,
+                                            {
+                                              method: "PATCH",
+                                              body: JSON.stringify({ salePrice: v }),
+                                            },
+                                          );
+                                        });
+                                      }
+                                    }}
+                                    className="w-24 rounded-lg border border-white/10 bg-card px-2 py-1 text-right font-bold tabular-nums text-primary"
+                                  />
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ))}
+            </div>
+          )}
+        </>
       )}
 
       {deletingProduct && isBranchAdmin && (

@@ -376,10 +376,15 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
         createdProductId = generateUuidV7();
         const productName = d.publishToMenu.productName ?? d.name;
         const cleanEditionTag = d.publishToMenu.editionTag?.trim() || null;
+        const nextProdSort = await client.query<{ next_sort: number }>(
+          `SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_sort
+           FROM menu_products WHERE branch_id = $1 AND category_id = $2`,
+          [branchId, categoryId],
+        );
         await client.query(
           `INSERT INTO menu_products
-             (id, branch_id, category_id, name, short_label, image_url, edition_tag, product_kind, is_available)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, 'standard', $8)`,
+             (id, branch_id, category_id, name, short_label, image_url, edition_tag, product_kind, is_available, sort_order)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 'standard', $8, $9)`,
           [
             createdProductId,
             branchId,
@@ -389,6 +394,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
             d.publishToMenu.imageUrl ?? null,
             cleanEditionTag,
             d.publishToMenu.isAvailable ?? true,
+            nextProdSort.rows[0]?.next_sort ?? 1,
           ],
         );
 

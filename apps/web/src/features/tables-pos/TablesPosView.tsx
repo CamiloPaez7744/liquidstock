@@ -187,11 +187,28 @@ export function TablesPosView({
   const currentTableLabel =
     store.diningTables.find((t) => t.id === selectedTableId)?.label ?? "Barra Rápida";
 
+  const categoryOrderMap = useMemo(
+    () => new Map(store.categories.map((c, idx) => [c.id, { index: idx, sortOrder: c.sortOrder, name: c.name }])),
+    [store.categories],
+  );
+
   const evaluatedCatalog = useMemo(() => {
-    return store.menuProducts
+    return [...store.menuProducts]
+      .sort((a, b) => {
+        const catA = categoryOrderMap.get(a.categoryId);
+        const catB = categoryOrderMap.get(b.categoryId);
+        const catDiff = (catA?.sortOrder ?? 9999) - (catB?.sortOrder ?? 9999);
+        if (catDiff !== 0) return catDiff;
+        const idxDiff = (catA?.index ?? 9999) - (catB?.index ?? 9999);
+        if (idxDiff !== 0) return idxDiff;
+        const prodDiff = (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+        if (prodDiff !== 0) return prodDiff;
+        return a.name.localeCompare(b.name, "es");
+      })
       .map((product) => {
         const presList = store.presentations
           .filter((pr) => pr.menuProductId === product.id)
+          .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
           .map((presentation) => {
             const availability = evaluatePresentationAvailability({
               product,
@@ -266,6 +283,7 @@ export function TablesPosView({
     store.presentations,
     store.promotionRules,
     store.featureFlags,
+    categoryOrderMap,
     inventoryMap,
     alliesMap,
     isoDay,
@@ -299,6 +317,33 @@ export function TablesPosView({
         return group.entries.some((e) => e.presentation.name.toLowerCase().includes(q));
       });
   }, [evaluatedCatalog, selectedCategoryId, search]);
+
+  const visibleCatalogByCategory = useMemo(() => {
+    const groups: Array<{
+      categoryId: string;
+      categoryName: string;
+      items: typeof visibleCatalog;
+    }> = [];
+    const byCat = new Map<string, typeof visibleCatalog>();
+    for (const item of visibleCatalog) {
+      const list = byCat.get(item.product.categoryId) ?? [];
+      list.push(item);
+      byCat.set(item.product.categoryId, list);
+    }
+    for (const cat of store.categories) {
+      const items = byCat.get(cat.id);
+      if (items && items.length > 0) {
+        groups.push({ categoryId: cat.id, categoryName: cat.name, items });
+        byCat.delete(cat.id);
+      }
+    }
+    for (const [catId, items] of byCat.entries()) {
+      if (items.length > 0) {
+        groups.push({ categoryId: catId, categoryName: "Otros", items });
+      }
+    }
+    return groups;
+  }, [visibleCatalog, store.categories]);
 
   const shiftMissing = !store.loading && !store.activeShift;
   const shiftExpired24h = Boolean(store.activeShift?.isExpired24h);
@@ -1437,9 +1482,23 @@ export function TablesPosView({
                 )}
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {visibleCatalog.map(({ product, entries }) => {
-                  const singleEntry = entries.length === 1 ? entries[0] : null;
+              <div className="space-y-5">
+                {visibleCatalogByCategory.map((catGroup) => (
+                  <section key={catGroup.categoryId} className="space-y-2.5">
+                    {(selectedCategoryId === "all" || visibleCatalogByCategory.length > 1) && (
+                      <div className="flex items-center gap-2 px-0.5">
+                        <h3 className="font-display text-xs font-bold uppercase tracking-wider text-primary">
+                          {catGroup.categoryName}
+                        </h3>
+                        <span className="h-px flex-1 bg-white/10" />
+                        <span className="text-[10px] font-semibold tabular-nums text-muted-foreground">
+                          {catGroup.items.length}
+                        </span>
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {catGroup.items.map(({ product, entries }) => {
+                        const singleEntry = entries.length === 1 ? entries[0] : null;
 
                   return (
                     <article
@@ -1967,6 +2026,9 @@ export function TablesPosView({
                     </article>
                   );
                 })}
+                    </div>
+                  </section>
+                ))}
               </div>
             )}
           </div>

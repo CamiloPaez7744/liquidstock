@@ -880,6 +880,86 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
     return reply.status(201).send({ id, name: parsed.data.name });
   });
 
+  // Admin atomic catalog ordering (categories, products within categories, and presentations) — synced 1:1 to POS!
+  app.put("/api/v1/branches/:branchId/catalog/order", async (request, reply) => {
+    const { branchId } = request.params as { branchId: string };
+    const auth = await requireBranchRole(request, reply, branchId, ["admin"]);
+    if (!auth) return;
+
+    const parsed = z
+      .object({
+        categoryIds: z.array(z.string().uuid()).optional(),
+        products: z
+          .array(
+            z.object({
+              id: z.string().uuid(),
+              categoryId: z.string().uuid().optional(),
+              sortOrder: z.number().int().min(0),
+            }),
+          )
+          .optional(),
+        presentations: z
+          .array(
+            z.object({
+              id: z.string().uuid(),
+              sortOrder: z.number().int().min(0),
+            }),
+          )
+          .optional(),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: "INVALID_CATALOG_ORDER",
+        message: "El formato de orden de la carta no es válido.",
+        issues: parsed.error.issues,
+      });
+    }
+
+    const { categoryIds, products, presentations } = parsed.data;
+    await withTransaction(async (client) => {
+      if (categoryIds && categoryIds.length > 0) {
+        for (let idx = 0; idx < categoryIds.length; idx += 1) {
+          await client.query(
+            `UPDATE categories SET sort_order = $3 WHERE id = $1 AND branch_id = $2`,
+            [categoryIds[idx], branchId, idx + 1],
+          );
+        }
+      }
+      if (products && products.length > 0) {
+        for (const prod of products) {
+          await client.query(
+            `UPDATE menu_products
+             SET sort_order = $3,
+                 category_id = COALESCE($4::uuid, category_id),
+                 updated_at = now()
+             WHERE id = $1 AND branch_id = $2`,
+            [prod.id, branchId, prod.sortOrder, prod.categoryId ?? null],
+          );
+        }
+      }
+      if (presentations && presentations.length > 0) {
+        for (const pres of presentations) {
+          await client.query(
+            `UPDATE product_presentations
+             SET sort_order = $3,
+                 updated_at = now()
+             WHERE id = $1 AND branch_id = $2`,
+            [pres.id, branchId, pres.sortOrder],
+          );
+        }
+      }
+    });
+
+    broadcastCatalogChange(branchId, "CATALOG_ORDER_UPDATED");
+    return {
+      updated: true,
+      categoriesCount: categoryIds?.length ?? 0,
+      productsCount: products?.length ?? 0,
+      presentationsCount: presentations?.length ?? 0,
+    };
+  });
+
   // Create Product (with optional image & ally)
   app.post("/api/v1/branches/:branchId/products", async (request, reply) => {
     const { branchId } = request.params as { branchId: string };
