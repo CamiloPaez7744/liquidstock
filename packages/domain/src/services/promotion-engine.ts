@@ -85,7 +85,20 @@ export function isPromotionEligibleAt(
 ): boolean {
   if (!rule.isActive) return false;
   if (!isWithinDateRange(clock.currentDateYYYYMMDD, rule.validFrom, rule.validUntil)) return false;
-  if (rule.daysOfWeek && rule.daysOfWeek.length > 0 && !rule.daysOfWeek.includes(clock.isoDayOfWeek)) {
+
+  const days = rule.daysOfWeek ?? [];
+  // Overnight promotion window (e.g. Fri 20:00 -> Sat 02:00): after midnight belongs to previous day's schedule
+  if (rule.startTime && rule.endTime && rule.startTime > rule.endTime) {
+    const prevIsoDay = clock.isoDayOfWeek === 1 ? 7 : clock.isoDayOfWeek - 1;
+    const appliesToday = days.length === 0 || days.includes(clock.isoDayOfWeek);
+    const appliesYesterday = days.length === 0 || days.includes(prevIsoDay);
+    return (
+      (appliesToday && clock.currentTimeHHMM >= rule.startTime) ||
+      (appliesYesterday && clock.currentTimeHHMM <= rule.endTime)
+    );
+  }
+
+  if (days.length > 0 && !days.includes(clock.isoDayOfWeek)) {
     return false;
   }
   return isWithinTimeWindow(clock.currentTimeHHMM, rule.startTime, rule.endTime);
@@ -123,16 +136,26 @@ function ruleMatchesScope(rule: PromotionRule, line: PricedLineInput): boolean {
 }
 
 function calculateRuleDiscountCents(rule: PromotionRule, line: PricedLineInput): number {
+  if (!Number.isFinite(line.unitPrice) || line.unitPrice < 0 || !Number.isFinite(line.quantity) || line.quantity <= 0) {
+    return 0;
+  }
   const unitCents = Money.fromMajor(line.unitPrice).toCents();
   const grossCents = unitCents * line.quantity;
   const minQty = rule.config.minQuantity ?? 1;
-  if (line.quantity < minQty) return 0;
+  if (!Number.isFinite(minQty) || minQty < 1 || line.quantity < minQty) return 0;
 
   switch (rule.ruleType) {
     case "bxgy": {
       const buyQty = rule.config.buyQty ?? 2;
       const payQty = rule.config.payQty ?? 1;
-      if (buyQty <= 1 || payQty >= buyQty || line.quantity < buyQty) {
+      if (
+        !Number.isInteger(buyQty) ||
+        !Number.isInteger(payQty) ||
+        buyQty <= 1 ||
+        payQty < 0 ||
+        payQty >= buyQty ||
+        line.quantity < buyQty
+      ) {
         return 0;
       }
       const completeBundles = Math.floor(line.quantity / buyQty);
@@ -140,15 +163,21 @@ function calculateRuleDiscountCents(rule: PromotionRule, line: PricedLineInput):
       return freeUnits * unitCents;
     }
     case "percentage_discount": {
-      const percent = Math.max(0, Math.min(100, rule.config.percent ?? 0));
+      const rawPct = rule.config.percent ?? 0;
+      if (!Number.isFinite(rawPct) || rawPct <= 0) return 0;
+      const percent = Math.max(0, Math.min(100, rawPct));
       return Math.round((grossCents * percent) / 100);
     }
     case "fixed_discount": {
-      const perUnitDiscount = Money.fromMajor(rule.config.fixedAmount ?? 0).toCents();
+      const rawFixed = rule.config.fixedAmount ?? 0;
+      if (!Number.isFinite(rawFixed) || rawFixed <= 0) return 0;
+      const perUnitDiscount = Money.fromMajor(rawFixed).toCents();
       return Math.min(grossCents, perUnitDiscount * line.quantity);
     }
     case "fixed_price": {
-      const promoUnitCents = Money.fromMajor(rule.config.fixedUnitPrice ?? line.unitPrice).toCents();
+      const rawPromoPrice = rule.config.fixedUnitPrice;
+      if (rawPromoPrice === undefined || !Number.isFinite(rawPromoPrice) || rawPromoPrice < 0) return 0;
+      const promoUnitCents = Money.fromMajor(rawPromoPrice).toCents();
       if (promoUnitCents >= unitCents) return 0;
       return (unitCents - promoUnitCents) * line.quantity;
     }
@@ -314,7 +343,14 @@ export function evaluateSubAccountPromotion(
   if (rule.ruleType === "bxgy") {
     const buyQty = rule.config.buyQty ?? 2;
     const payQty = rule.config.payQty ?? 1;
-    if (buyQty <= 1 || payQty >= buyQty || totalQty < buyQty) {
+    if (
+      !Number.isInteger(buyQty) ||
+      !Number.isInteger(payQty) ||
+      buyQty <= 1 ||
+      payQty < 0 ||
+      payQty >= buyQty ||
+      totalQty < buyQty
+    ) {
       return { ruleId: rule.id, ruleName: rule.name, totalDiscount: 0, allocations: [] };
     }
 
@@ -355,13 +391,22 @@ export function evaluateSubAccountPromotion(
       let discCents = 0;
 
       if (rule.ruleType === "percentage_discount") {
-        const pct = Math.max(0, Math.min(100, rule.config.percent ?? 0));
-        discCents = Math.round((grossCents * pct) / 100);
+        const rawPct = rule.config.percent ?? 0;
+        if (Number.isFinite(rawPct) && rawPct > 0) {
+          const pct = Math.max(0, Math.min(100, rawPct));
+          discCents = Math.round((grossCents * pct) / 100);
+        }
       } else if (rule.ruleType === "fixed_discount") {
-        discCents = Math.min(grossCents, Money.fromMajor(rule.config.fixedAmount ?? 0).toCents() * line.quantity);
+        const rawFixed = rule.config.fixedAmount ?? 0;
+        if (Number.isFinite(rawFixed) && rawFixed > 0) {
+          discCents = Math.min(grossCents, Money.fromMajor(rawFixed).toCents() * line.quantity);
+        }
       } else if (rule.ruleType === "fixed_price") {
-        const promoUnit = Money.fromMajor(rule.config.fixedUnitPrice ?? line.unitPrice).toCents();
-        discCents = promoUnit < unitCents ? (unitCents - promoUnit) * line.quantity : 0;
+        const rawPromoPrice = rule.config.fixedUnitPrice;
+        if (rawPromoPrice !== undefined && Number.isFinite(rawPromoPrice) && rawPromoPrice >= 0) {
+          const promoUnit = Money.fromMajor(rawPromoPrice).toCents();
+          discCents = promoUnit < unitCents ? (unitCents - promoUnit) * line.quantity : 0;
+        }
       }
 
       if (discCents > 0) {

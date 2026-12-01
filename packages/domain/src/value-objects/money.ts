@@ -9,12 +9,16 @@ export class Money {
     if (!Number.isFinite(amount)) {
       throw new Error(`Invalid monetary amount: ${amount}`);
     }
-    return new Money(Math.round(amount * 100));
+    const cents = Math.round(amount * 100);
+    if (!Number.isSafeInteger(cents)) {
+      throw new Error(`Monetary amount out of safe bounds: ${amount}`);
+    }
+    return new Money(cents);
   }
 
   static fromCents(cents: number): Money {
-    if (!Number.isInteger(cents)) {
-      throw new Error(`Cents must be an integer, received: ${cents}`);
+    if (!Number.isSafeInteger(cents)) {
+      throw new Error(`Cents must be a safe integer, received: ${cents}`);
     }
     return new Money(cents);
   }
@@ -40,11 +44,17 @@ export class Money {
   }
 
   multiply(factor: number): Money {
-    return new Money(Math.round(this.cents * factor));
+    if (!Number.isFinite(factor)) {
+      throw new Error(`Invalid monetary factor: ${factor}`);
+    }
+    return Money.fromCents(Math.round(this.cents * factor));
   }
 
   percentage(percent: number): Money {
-    return new Money(Math.round((this.cents * percent) / 100));
+    if (!Number.isFinite(percent)) {
+      throw new Error(`Invalid monetary percentage: ${percent}`);
+    }
+    return Money.fromCents(Math.round((this.cents * percent) / 100));
   }
 
   maxZero(): Money {

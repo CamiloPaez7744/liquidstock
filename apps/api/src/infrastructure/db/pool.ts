@@ -69,9 +69,18 @@ function shouldUseSsl(url: string): boolean {
 function buildPgConnectionConfig(rawUrl: string): {
   connectionString: string;
   useSsl: boolean;
+  rejectUnauthorized: boolean;
   safeSummary: string;
 } {
   const useSsl = shouldUseSsl(rawUrl);
+  const lower = rawUrl.toLowerCase();
+  const explicitVerify =
+    lower.includes("sslmode=verify-full") ||
+    lower.includes("sslmode=verify-ca") ||
+    process.env.PG_SSL_REJECT_UNAUTHORIZED === "true";
+  const rejectUnauthorized =
+    process.env.PG_SSL_REJECT_UNAUTHORIZED === "false" ? false : explicitVerify;
+
   try {
     const parsed = new URL(rawUrl);
     // Neon's default connection string includes `channel_binding=require`,
@@ -81,17 +90,19 @@ function buildPgConnectionConfig(rawUrl: string): {
     if (useSsl) {
       parsed.searchParams.delete("sslmode");
     }
-    const safeSummary = `host=${parsed.hostname} port=${parsed.port || "5432"} db=${parsed.pathname.replace(/^\//, "") || "postgres"} ssl=${useSsl}`;
+    const safeSummary = `host=${parsed.hostname} port=${parsed.port || "5432"} db=${parsed.pathname.replace(/^\//, "") || "postgres"} ssl=${useSsl} verifyTls=${rejectUnauthorized}`;
     return {
       connectionString: parsed.toString(),
       useSsl,
+      rejectUnauthorized,
       safeSummary,
     };
   } catch {
     return {
       connectionString: rawUrl,
       useSsl,
-      safeSummary: `ssl=${useSsl} (unparsed connection string)`,
+      rejectUnauthorized,
+      safeSummary: `ssl=${useSsl} verifyTls=${rejectUnauthorized} (unparsed connection string)`,
     };
   }
 }
@@ -106,7 +117,7 @@ function getPgPool(): pg.Pool {
       idleTimeoutMillis: 20_000,
       connectionTimeoutMillis: 30_000,
       keepAlive: true,
-      ssl: cfg.useSsl ? { rejectUnauthorized: false } : undefined,
+      ssl: cfg.useSsl ? { rejectUnauthorized: cfg.rejectUnauthorized } : undefined,
     });
     // Prevent unhandled 'error' crashes when serverless Postgres (e.g. Neon) closes idle connections
     pgPool.on("error", (err) => {
@@ -116,23 +127,32 @@ function getPgPool(): pg.Pool {
   return pgPool;
 }
 
+function enqueuePgliteOp<T>(op: () => Promise<T>): Promise<T> {
+  const next = pgliteTxQueue.then(op, op);
+  pgliteTxQueue = next.catch(() => {});
+  return next;
+}
+
 export const db: DbClient = {
   async query<T extends Record<string, unknown> = Record<string, unknown>>(
     sql: string,
     params?: unknown[],
   ): Promise<QueryResultLike<T>> {
     if (isPglite) {
-      const res = await getPglite().query<T>(sql, params);
-      const count = res.rows.length > 0 ? res.rows.length : (res.affectedRows ?? 0);
-      return { rows: res.rows, rowCount: count };
+      return enqueuePgliteOp(async () => {
+        const res = await getPglite().query<T>(sql, params);
+        const count = res.rows.length > 0 ? res.rows.length : (res.affectedRows ?? 0);
+        return { rows: res.rows, rowCount: count };
+      });
     }
     const res = await getPgPool().query<T>(sql, params);
     return { rows: res.rows, rowCount: res.rowCount };
   },
   async exec(sql: string): Promise<void> {
     if (isPglite) {
-      await getPglite().exec(sql);
-      return;
+      return enqueuePgliteOp(async () => {
+        await getPglite().exec(sql);
+      });
     }
     await getPgPool().query(sql);
   },
@@ -140,8 +160,8 @@ export const db: DbClient = {
 
 export async function withTransaction<T>(fn: (client: DbClient) => Promise<T>): Promise<T> {
   if (isPglite) {
-    // Serialize transactions on embedded PGlite (single-connection engine)
-    const run = async () => {
+    // Serialize all PGlite operations and transactions (single-connection engine)
+    return enqueuePgliteOp(async () => {
       const instance = getPglite();
       return instance.transaction(async (tx) => {
         const txClient: DbClient = {
@@ -159,10 +179,7 @@ export async function withTransaction<T>(fn: (client: DbClient) => Promise<T>): 
         };
         return fn(txClient);
       });
-    };
-    const next = pgliteTxQueue.then(run, run);
-    pgliteTxQueue = next.catch(() => {});
-    return next;
+    });
   }
 
   const client = await getPgPool().connect();
@@ -179,16 +196,22 @@ export async function withTransaction<T>(fn: (client: DbClient) => Promise<T>): 
     },
   };
 
+  let releaseErr: Error | undefined;
   try {
     await client.query("BEGIN");
     const result = await fn(wrapped);
     await client.query("COMMIT");
     return result;
   } catch (error) {
-    await client.query("ROLLBACK");
+    try {
+      await client.query("ROLLBACK");
+    } catch (rbErr) {
+      releaseErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+      console.error("[pg-pool] rollback failed:", releaseErr.message);
+    }
     throw error;
   } finally {
-    client.release();
+    client.release(releaseErr);
   }
 }
 

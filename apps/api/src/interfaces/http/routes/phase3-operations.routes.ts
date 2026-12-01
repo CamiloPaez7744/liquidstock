@@ -7,25 +7,41 @@ import {
 } from "../../../infrastructure/auth/auth-guard.js";
 import { db, withTransaction } from "../../../infrastructure/db/pool.js";
 import { branchHub } from "../../../infrastructure/realtime/branch-hub.js";
+import {
+  boundedMoneyPositiveSchema,
+  getLocalDateParts,
+  requireValidUuid,
+  zonedWallClockToUtc,
+} from "../validation.js";
 
 const repaymentSchema = z.object({
   paymentMethodId: z.string().uuid(),
-  amount: z.number().positive(),
+  amount: boundedMoneyPositiveSchema,
   notes: z.string().max(240).optional().nullable(),
 });
 
-function resolvePeriodStart(period: "daily" | "weekly" | "monthly" | "all"): Date {
-  const now = new Date();
+function resolvePeriodStart(period: "daily" | "weekly" | "monthly" | "all", timeZone = "America/Bogota"): Date {
+  const nowParts = getLocalDateParts(new Date(), timeZone);
   if (period === "daily") {
-    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    return zonedWallClockToUtc(nowParts.year, nowParts.month, nowParts.day, 0, 0, 0, 0, timeZone);
   }
   if (period === "weekly") {
-    return new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6, 0, 0, 0, 0);
+    const startDay = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day - 6));
+    return zonedWallClockToUtc(
+      startDay.getUTCFullYear(),
+      startDay.getUTCMonth() + 1,
+      startDay.getUTCDate(),
+      0,
+      0,
+      0,
+      0,
+      timeZone,
+    );
   }
   if (period === "monthly") {
-    return new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+    return zonedWallClockToUtc(nowParts.year, nowParts.month, 1, 0, 0, 0, 0, timeZone);
   }
-  return new Date(2000, 0, 1);
+  return new Date(Date.UTC(2000, 0, 1));
 }
 
 export async function registerPhase3OperationsRoutes(app: FastifyInstance) {
@@ -34,6 +50,7 @@ export async function registerPhase3OperationsRoutes(app: FastifyInstance) {
   // ============================================================================
   app.post("/api/v1/branches/:branchId/customers/:customerId/repayments", async (request, reply) => {
     const { branchId, customerId } = request.params as { branchId: string; customerId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, customerId, "Cliente")) return;
     const auth = await requireBranchModulePermission(request, reply, branchId, "cash", "edit");
     if (!auth) return;
 
@@ -185,6 +202,7 @@ export async function registerPhase3OperationsRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/branches/:branchId/customers/:customerId/ledger", async (request, reply) => {
     const { branchId, customerId } = request.params as { branchId: string; customerId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, customerId, "Cliente")) return;
     const auth = await requireBranchModulePermission(request, reply, branchId, "cash", "view");
     if (!auth) return;
 

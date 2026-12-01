@@ -1,4 +1,9 @@
-import { API_BASE_URL, getAuthToken, WS_BASE_URL } from "../api/api-client.js";
+import {
+  API_BASE_URL,
+  clearStoredSession,
+  getAuthToken,
+  WS_BASE_URL,
+} from "../api/api-client.js";
 import { getOrCreateDeviceId, localDb } from "../storage/dexie/db.js";
 
 export type ConnectivityState = "online" | "syncing" | "offline";
@@ -8,14 +13,19 @@ export interface SyncStatusSnapshot {
   pendingCount: number;
   lastSyncedAt: string | null;
   wsConnected: boolean;
+  lastSyncError?: string | null;
 }
 
 type StatusListener = (snapshot: SyncStatusSnapshot) => void;
 type RemoteEventListener = (eventType: string) => void;
 
+const MAX_BATCH_COMMANDS = 200;
+const MAX_CLIENT_ERROR_ATTEMPTS = 3;
+
 export class SyncEngine {
   private readonly statusListeners = new Set<StatusListener>();
   private readonly remoteListeners = new Set<RemoteEventListener>();
+  private readonly flushingBranches = new Set<string>();
   private socket: WebSocket | null = null;
   private flushTimer: number | null = null;
   private reconnectTimer: number | null = null;
@@ -25,6 +35,7 @@ export class SyncEngine {
     pendingCount: 0,
     lastSyncedAt: null,
     wsConnected: false,
+    lastSyncError: null,
   };
 
   subscribe(listener: StatusListener): () => void {
@@ -64,7 +75,7 @@ export class SyncEngine {
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
 
-    void this.refreshPendingCount();
+    void this.refreshPendingCount(branchId);
     this.connectWebSocket(branchId);
     this.flushTimer = window.setInterval(() => {
       void this.flushOutbox(branchId);
@@ -114,19 +125,26 @@ export class SyncEngine {
     }
   }
 
-  async refreshPendingCount(): Promise<number> {
-    const pendingCount = await localDb.syncOutbox
-      .where("syncStatus")
-      .equals("pending")
-      .count();
+  async refreshPendingCount(branchId?: string): Promise<number> {
+    const targetBranch = branchId ?? this.activeBranchId;
+    const pendingCount = targetBranch
+      ? await localDb.syncOutbox
+          .where("[branchId+syncStatus]")
+          .equals([targetBranch, "pending"])
+          .count()
+      : await localDb.syncOutbox.where("syncStatus").equals("pending").count();
     this.emit({ pendingCount });
     return pendingCount;
   }
 
   async flushOutbox(branchId: string): Promise<boolean> {
+    if (this.flushingBranches.has(branchId)) {
+      return false;
+    }
+
     const pending = await localDb.syncOutbox
-      .where("syncStatus")
-      .equals("pending")
+      .where("[branchId+syncStatus]")
+      .equals([branchId, "pending"])
       .sortBy("idempotencyKey");
 
     this.emit({ pendingCount: pending.length });
@@ -134,6 +152,8 @@ export class SyncEngine {
       return false;
     }
 
+    const batch = pending.slice(0, MAX_BATCH_COMMANDS);
+    this.flushingBranches.add(branchId);
     this.emit({ connectivity: "syncing" });
     try {
       const token = getAuthToken();
@@ -146,7 +166,7 @@ export class SyncEngine {
         body: JSON.stringify({
           branchId,
           deviceId: getOrCreateDeviceId(),
-          commands: pending.map((p) => ({
+          commands: batch.map((p) => ({
             idempotencyKey: p.idempotencyKey,
             branchId: p.branchId,
             deviceId: p.deviceId,
@@ -158,33 +178,127 @@ export class SyncEngine {
         }),
       });
 
+      if (response.status === 401) {
+        clearStoredSession();
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("liquistock:unauthorized"));
+        }
+        this.emit({ connectivity: "online", lastSyncError: "Sesión expirada. Inicia sesión nuevamente." });
+        return false;
+      }
+
       if (!response.ok) {
-        throw new Error(`Sync HTTP ${response.status}`);
+        let serverErrorCode: string | null = null;
+        let serverErrorMessage = `Sync HTTP ${response.status}`;
+        try {
+          const errBody = (await response.json()) as { error?: string; message?: string };
+          serverErrorCode = typeof errBody.error === "string" ? errBody.error : null;
+          if (typeof errBody.message === "string" && errBody.message) {
+            serverErrorMessage = errBody.message;
+          } else if (serverErrorCode) {
+            serverErrorMessage = serverErrorCode;
+          }
+        } catch {
+          // Ignore non-JSON error body
+        }
+
+        // 409 SHIFT_REQUIRED / SHIFT_EXPIRED_24H: server is reachable, keep commands pending until shift is open
+        if (response.status === 409) {
+          this.emit({ connectivity: "online", lastSyncError: serverErrorMessage });
+          return false;
+        }
+
+        // Permanent/poison 4xx client errors: track attempts and quarantine after threshold so outbox doesn't deadlock
+        if (response.status >= 400 && response.status < 500) {
+          let quarantined = false;
+          await localDb.transaction("rw", localDb.syncOutbox, async () => {
+            for (const cmd of batch) {
+              const nextAttempts = (cmd.attempts ?? 0) + 1;
+              const nextStatus =
+                nextAttempts >= MAX_CLIENT_ERROR_ATTEMPTS ? "rejected" : "pending";
+              if (nextStatus === "rejected") quarantined = true;
+              await localDb.syncOutbox.update(cmd.idempotencyKey, {
+                attempts: nextAttempts,
+                lastError: serverErrorMessage,
+                syncStatus: nextStatus,
+              });
+            }
+          });
+          const remaining = await this.refreshPendingCount(branchId);
+          this.emit({
+            connectivity: "online",
+            pendingCount: remaining,
+            lastSyncError: serverErrorMessage,
+          });
+          if (quarantined) {
+            for (const cb of this.remoteListeners) {
+              cb("SYNC_QUARANTINED");
+            }
+          }
+          return false;
+        }
+
+        throw new Error(serverErrorMessage);
       }
 
       const data = (await response.json()) as {
-        receipts: Array<{ idempotencyKey: string; status: string }>;
+        receipts: Array<{
+          idempotencyKey: string;
+          status: string;
+          errorCode?: string;
+          detail?: string;
+        }>;
         serverTime: string;
       };
 
+      let hadRejectionOrConflict = false;
+      let latestError: string | null = null;
+
       await localDb.transaction("rw", localDb.syncOutbox, async () => {
         for (const receipt of data.receipts) {
-          await localDb.syncOutbox.update(receipt.idempotencyKey, {
-            syncStatus: receipt.status === "conflict_flagged" ? "conflict" : "synced",
-          });
+          const existing = await localDb.syncOutbox.get(receipt.idempotencyKey);
+          if (receipt.status === "rejected") {
+            hadRejectionOrConflict = true;
+            latestError = receipt.detail ?? receipt.errorCode ?? "Operación rechazada por el servidor";
+            await localDb.syncOutbox.update(receipt.idempotencyKey, {
+              syncStatus: "rejected",
+              attempts: (existing?.attempts ?? 0) + 1,
+              lastError: latestError,
+            });
+          } else if (receipt.status === "conflict_flagged") {
+            hadRejectionOrConflict = true;
+            await localDb.syncOutbox.update(receipt.idempotencyKey, {
+              syncStatus: "conflict",
+              lastError: receipt.detail,
+            });
+          } else {
+            await localDb.syncOutbox.update(receipt.idempotencyKey, {
+              syncStatus: "synced",
+            });
+          }
         }
       });
 
-      const remaining = await this.refreshPendingCount();
+      const remaining = await this.refreshPendingCount(branchId);
       this.emit({
         connectivity: "online",
         pendingCount: remaining,
         lastSyncedAt: data.serverTime,
+        lastSyncError: latestError,
       });
+
+      if (hadRejectionOrConflict) {
+        for (const cb of this.remoteListeners) {
+          cb("SYNC_RECONCILE");
+        }
+      }
+
       return true;
     } catch {
       this.emit({ connectivity: "offline" });
       return false;
+    } finally {
+      this.flushingBranches.delete(branchId);
     }
   }
 }

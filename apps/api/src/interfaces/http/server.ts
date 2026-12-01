@@ -14,6 +14,7 @@ import {
   loadAuthContextFromToken,
   requireBranchModulePermission,
 } from "../../infrastructure/auth/auth-guard.js";
+import { assertJwtConfigValid } from "../../infrastructure/auth/jwt.js";
 import { closeDb, db, dbEngineLabel } from "../../infrastructure/db/pool.js";
 import { getBranchOpenShiftStatus } from "../../infrastructure/db/treasury.js";
 import { isCloudinaryConfigured } from "../../infrastructure/media/cloudinary.js";
@@ -25,39 +26,164 @@ import { registerBootstrapRoutes } from "./routes/bootstrap.routes.js";
 import { registerInventoryRoutes } from "./routes/inventory.routes.js";
 import { registerPhase3OperationsRoutes } from "./routes/phase3-operations.routes.js";
 import { registerShiftsAndKpisRoutes } from "./routes/shifts-kpis.routes.js";
+import { isValidUuid } from "./validation.js";
 
 const syncBatchSchema = z.object({
   branchId: z.string().uuid(),
-  deviceId: z.string().min(1),
-  commands: z.array(
-    z.object({
-      idempotencyKey: z.string().uuid(),
-      branchId: z.string().uuid(),
-      deviceId: z.string().min(1),
-      userId: z.string().uuid(),
-      commandType: z.enum([
-        "OPEN_TABLE_SESSION",
-        "CREATE_SUB_ACCOUNT",
-        "UPDATE_SUB_ACCOUNT",
-        "DELETE_SUB_ACCOUNT",
-        "ADD_ORDER_ITEM",
-        "ADD_CUSTOM_CHARGE",
-        "VOID_ORDER_ITEM",
-        "MOVE_ORDER_ITEM",
-        "ADJUST_ORDER_ITEM_PRICE",
-        "APPLY_PROMOTION_TO_SUB_ACCOUNT",
-        "RECORD_PAYMENT",
-        "CHARGE_SUB_ACCOUNT_CREDIT",
-        "CLOSE_CASH_SHIFT",
-      ]),
-      clientHlc: z.string().datetime(),
-      payload: z.record(z.unknown()),
-    }),
-  ),
+  deviceId: z.string().min(1).max(120),
+  commands: z
+    .array(
+      z.object({
+        idempotencyKey: z.string().uuid(),
+        branchId: z.string().uuid(),
+        deviceId: z.string().min(1).max(120),
+        userId: z.string().uuid(),
+        commandType: z.enum([
+          "OPEN_TABLE_SESSION",
+          "CREATE_SUB_ACCOUNT",
+          "UPDATE_SUB_ACCOUNT",
+          "DELETE_SUB_ACCOUNT",
+          "ADD_ORDER_ITEM",
+          "ADD_CUSTOM_CHARGE",
+          "VOID_ORDER_ITEM",
+          "MOVE_ORDER_ITEM",
+          "ADJUST_ORDER_ITEM_PRICE",
+          "APPLY_PROMOTION_TO_SUB_ACCOUNT",
+          "RECORD_PAYMENT",
+          "CHARGE_SUB_ACCOUNT_CREDIT",
+          "CLOSE_CASH_SHIFT",
+        ]),
+        clientHlc: z.string().datetime(),
+        payload: z.record(z.unknown()),
+      }),
+    )
+    .max(200),
 });
 
+function isAllowedDevOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const h = parsed.hostname.toLowerCase();
+    return (
+      h === "localhost" ||
+      h === "127.0.0.1" ||
+      h === "[::1]" ||
+      /^192\.168\.\d{1,3}\.\d{1,3}$/.test(h) ||
+      /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h) ||
+      /^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(h)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function buildServer() {
-  const app = Fastify({ logger: true });
+  assertJwtConfigValid();
+
+  const app = Fastify({
+    trustProxy: process.env.TRUST_PROXY === "true" || Boolean(process.env.RENDER),
+    logger: {
+      serializers: {
+        req(req) {
+          const safeUrl = (req.url ?? "").replace(/([?&]token=)[^&]+/gi, "$1[REDACTED]");
+          return {
+            method: req.method,
+            url: safeUrl,
+            host: req.host,
+            remoteAddress: req.ip,
+          };
+        },
+      },
+    },
+  });
+
+  // Security headers on every HTTP response
+  app.addHook("onSend", async (_request, reply, payload) => {
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("X-Frame-Options", "DENY");
+    reply.header("Referrer-Policy", "no-referrer");
+    reply.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    return payload;
+  });
+
+  // Global sanitized error handler: map PostgreSQL & domain errors cleanly without leaking internal SQL schema!
+  app.setErrorHandler((err, request, reply) => {
+    const pgCode =
+      typeof err === "object" && err && "code" in err ? String((err as { code?: unknown }).code) : "";
+    const msg = err instanceof Error ? err.message : "";
+
+    const domainErrorMap: Record<string, { status: number; message: string }> = {
+      INVENTORY_ITEM_NOT_FOUND: { status: 404, message: "Insumo no encontrado." },
+      PRESENTATION_NOT_FOUND: { status: 404, message: "Presentación no encontrada." },
+      QUANTITY_REQUIRED: { status: 400, message: "Debes ingresar una cantidad válida." },
+      PURCHASE_QUANTITY_MUST_BE_POSITIVE: { status: 400, message: "La cantidad de compra debe ser positiva." },
+      PAYMENT_METHOD_REQUIRED: { status: 400, message: "Selecciona un medio de pago para registrar el egreso." },
+      INVALID_PAYMENT_METHOD: { status: 400, message: "Medio de pago inválido para esta sucursal." },
+      INVALID_CATEGORY: { status: 400, message: "Categoría inválida para esta sucursal." },
+      CATEGORY_REQUIRED_FOR_MENU: { status: 400, message: "Debes seleccionar o crear una categoría para el menú." },
+      CATEGORY_REQUIRED: { status: 400, message: "Debes seleccionar o crear una categoría." },
+    };
+
+    const mapped = domainErrorMap[msg];
+    if (mapped) {
+      return reply.status(mapped.status).send({ error: msg, message: mapped.message });
+    }
+
+    if (pgCode === "22P02") {
+      return reply.status(400).send({
+        error: "INVALID_INPUT_SYNTAX",
+        message: "Formato de parámetro o identificador inválido.",
+      });
+    }
+    if (pgCode === "22003") {
+      return reply.status(400).send({
+        error: "NUMERIC_OUT_OF_RANGE",
+        message: "El valor numérico ingresado excede el límite permitido.",
+      });
+    }
+    if (pgCode === "23505") {
+      return reply.status(409).send({
+        error: "DUPLICATE_RECORD",
+        message: "Ya existe un registro con esos mismos datos.",
+      });
+    }
+    if (pgCode === "23503") {
+      return reply.status(409).send({
+        error: "REFERENCE_CONFLICT",
+        message: "La referencia solicitada no existe o está en uso por otros registros.",
+      });
+    }
+    if (pgCode === "23514") {
+      return reply.status(400).send({
+        error: "CONSTRAINT_VIOLATION",
+        message: "Los datos no cumplen las reglas de integridad permitidas.",
+      });
+    }
+    if (pgCode === "42501") {
+      return reply.status(403).send({
+        error: "IMMUTABLE_LEDGER",
+        message: "Este registro contable es inmutable y solo admite asientos compensatorios.",
+      });
+    }
+
+    const fastifyStatus =
+      typeof err === "object" && err && "statusCode" in err
+        ? Number((err as { statusCode?: unknown }).statusCode)
+        : 500;
+    if (fastifyStatus >= 400 && fastifyStatus < 500) {
+      return reply.status(fastifyStatus).send({
+        error: "BAD_REQUEST",
+        message: msg || "Solicitud inválida.",
+      });
+    }
+
+    request.log.error({ err }, "Unhandled server error");
+    return reply.status(500).send({
+      error: "INTERNAL_SERVER_ERROR",
+      message: "Ocurrió un error interno procesando la solicitud.",
+    });
+  });
 
   // Safe idempotent schema evolution for live embedded PGlite / PostgreSQL instances
   try {
@@ -193,8 +319,24 @@ export async function buildServer() {
     await db.query(
       `ALTER TABLE combo_templates ADD COLUMN IF NOT EXISTS fixed_recipes jsonb NOT NULL DEFAULT '[]'::jsonb`,
     );
-  } catch {
-    // Table may not exist yet before migrations run in test harness
+    await db.query(
+      `ALTER TABLE menu_products ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true`,
+    );
+    await db.query(
+      `ALTER TABLE product_presentations ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true`,
+    );
+    await db.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS users_single_super_admin_uq ON users ((true)) WHERE is_super_admin = true`,
+    );
+    await db.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_uq ON users (lower(email)) WHERE email IS NOT NULL`,
+    );
+  } catch (err: unknown) {
+    const pgCode =
+      typeof err === "object" && err && "code" in err ? String((err as { code?: unknown }).code) : "";
+    if (pgCode !== "42P01") {
+      app.log.warn({ err }, "Startup idempotent DDL warning");
+    }
   }
 
   const uploadDir = path.resolve(process.env.UPLOAD_DIR ?? "./uploads");
@@ -203,12 +345,27 @@ export async function buildServer() {
   const rawCorsOrigins = (process.env.CORS_ORIGIN ?? "")
     .split(",")
     .map((origin) => origin.trim().replace(/\/+$/, ""))
-    .filter(Boolean);
-  const corsOrigin: boolean | string[] =
-    rawCorsOrigins.length === 0 || rawCorsOrigins.includes("*") ? true : rawCorsOrigins;
+    .filter((o) => Boolean(o) && o !== "*");
+  const allowlist = new Set(rawCorsOrigins);
 
   await app.register(cors, {
-    origin: corsOrigin,
+    origin: (origin, cb) => {
+      // Allow non-browser clients (no Origin header)
+      if (!origin) {
+        cb(null, true);
+        return;
+      }
+      const clean = origin.replace(/\/+$/, "");
+      if (allowlist.size > 0) {
+        cb(null, allowlist.has(clean));
+        return;
+      }
+      if (process.env.NODE_ENV !== "production" && isAllowedDevOrigin(clean)) {
+        cb(null, true);
+        return;
+      }
+      cb(null, false);
+    },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
@@ -224,7 +381,7 @@ export async function buildServer() {
 
   const syncUseCase = new ProcessSyncBatchUseCase(new PostgresSyncRepository());
 
-  app.get("/health", async () => {
+  app.get("/health", async (_request, reply) => {
     const mediaStorage = isCloudinaryConfigured() ? "cloudinary" : "local-disk";
     try {
       await db.query("SELECT 1");
@@ -236,20 +393,24 @@ export async function buildServer() {
         service: "liquistock-api",
       };
     } catch {
-      return {
+      return reply.status(503).send({
         status: "degraded",
         database: "unreachable",
         engine: dbEngineLabel,
         mediaStorage,
         service: "liquistock-api",
-      };
+      });
     }
   });
 
   // Authenticated Real-time multi-tablet WebSocket channel scoped by branch
   app.get("/ws/:branchId", { websocket: true }, async (socket, req) => {
     const { branchId } = req.params as { branchId: string };
-    const token = extractBearerToken(req);
+    if (!isValidUuid(branchId)) {
+      socket.close(1008, "Invalid branchId");
+      return;
+    }
+    const token = extractBearerToken(req, { allowQueryToken: true });
     const auth = token ? await loadAuthContextFromToken(token) : null;
     if (!auth || !auth.memberships.some((m) => m.branchId === branchId)) {
       socket.close(1008, "Unauthorized");
@@ -285,6 +446,11 @@ export async function buildServer() {
     );
     if (!auth) return;
 
+    const actorMembership = auth.memberships.find((m) => m.branchId === parsed.data.branchId);
+    if (!actorMembership) {
+      return reply.status(403).send({ error: "BRANCH_ACCESS_DENIED" });
+    }
+
     // Enforce active cash shift (< 24h) before accepting new POS sales/orders
     const saleCommands = new Set([
       "OPEN_TABLE_SESSION",
@@ -317,7 +483,9 @@ export async function buildServer() {
       userId: auth.userId,
     }));
 
-    const result = await syncUseCase.execute(authenticatedCommands);
+    const result = await syncUseCase.execute(authenticatedCommands, {
+      role: actorMembership.role,
+    });
 
     if (result.receipts.some((r) => r.status === "applied" || r.status === "conflict_flagged")) {
       branchHub.broadcast({

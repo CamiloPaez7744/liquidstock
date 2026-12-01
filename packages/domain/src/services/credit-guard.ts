@@ -3,6 +3,7 @@ import { Money } from "../value-objects/money.js";
 
 export type CreditDecisionCode =
   | "APPROVED"
+  | "INVALID_AMOUNT"
   | "BLOCKED_BLACKLIST"
   | "NOT_AUTHORIZED_STANDARD"
   | "EXCEEDS_CREDIT_LIMIT";
@@ -23,8 +24,20 @@ export interface CreditEvaluationResult {
  * Runs offline in the tablet so a waiter can NEVER accidentally extend credit to a blacklisted customer.
  */
 export function evaluateCreditRequest(customer: Customer, requestedAmount: number): CreditEvaluationResult {
+  if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+    return {
+      allowed: false,
+      code: "INVALID_AMOUNT",
+      message: "El monto a fiar debe ser mayor a $0.",
+      availableCredit: 0,
+      maxCreditableAmount: 0,
+      requiredUpfrontCash: 0,
+      requiresAdminOverride: false,
+    };
+  }
+
   const requested = Money.fromMajor(requestedAmount);
-  const currentDebt = Money.fromMajor(customer.currentDebt);
+  const currentDebt = Money.fromMajor(Math.max(0, customer.currentDebt));
 
   if (customer.creditStatus === "blacklist_blocked") {
     return {

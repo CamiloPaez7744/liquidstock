@@ -18,19 +18,108 @@ import {
   type ProductPresentation,
   type PromotionRule,
 } from "@liquistock/domain";
-import type { ISyncRepository, SyncCommandReceipt } from "../../domain/ports/sync-repository.port.js";
+import type {
+  ISyncRepository,
+  SyncActorContext,
+  SyncCommandReceipt,
+} from "../../domain/ports/sync-repository.port.js";
+import { SyncRejectionError } from "../../application/sync/process-sync-batch.use-case.js";
+import { isValidUuid, MAX_MONEY } from "../../interfaces/http/validation.js";
 import { type DbClient, withTransaction } from "./pool.js";
 
-function getBranchClock(clientHlc: string): { isoDay: number; hhmm: string; yyyymmdd: string } {
-  const date = new Date(clientHlc);
-  const jsDay = date.getDay(); // 0=Sun..6=Sat
-  const isoDay = jsDay === 0 ? 7 : jsDay;
-  const hh = String(date.getHours()).padStart(2, "0");
-  const mm = String(date.getMinutes()).padStart(2, "0");
-  const yyyy = date.getFullYear();
-  const mo = String(date.getMonth() + 1).padStart(2, "0");
-  const dd = String(date.getDate()).padStart(2, "0");
-  return { isoDay, hhmm: `${hh}:${mm}`, yyyymmdd: `${yyyy}-${mo}-${dd}` };
+const MAX_CLOCK_DRIFT_MS = 24 * 60 * 60 * 1000; // Clamp offline clientHlc to +/-24h of server clock
+
+function requireUuid(value: unknown, fieldName: string): string {
+  if (!isValidUuid(value)) {
+    throw new SyncRejectionError("INVALID_UUID", `Campo ${fieldName} inválido.`);
+  }
+  return value;
+}
+
+function optionalUuid(value: unknown, fieldName: string): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (!isValidUuid(value)) {
+    throw new SyncRejectionError("INVALID_UUID", `Campo ${fieldName} inválido.`);
+  }
+  return value;
+}
+
+function requirePositiveInt(value: unknown, fieldName: string, max = 1000): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < 1 || num > max) {
+    throw new SyncRejectionError("INVALID_QUANTITY", `Campo ${fieldName} debe ser un entero entre 1 y ${max}.`);
+  }
+  return num;
+}
+
+function requireFiniteMoney(value: unknown, fieldName: string, options?: { allowZero?: boolean }): number {
+  const num = Number(value);
+  const min = options?.allowZero ? 0 : 0.0001;
+  if (!Number.isFinite(num) || num < min || num > MAX_MONEY) {
+    throw new SyncRejectionError(
+      "INVALID_AMOUNT",
+      `Campo ${fieldName} debe ser un monto válido ${options?.allowZero ? ">= 0" : "> 0"}.`,
+    );
+  }
+  return Math.round(num * 100) / 100;
+}
+
+const WEEKDAY_TO_ISO: Record<string, number> = {
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+  Sun: 7,
+};
+
+function getBranchClock(
+  clientHlc: string,
+  timeZone = "America/Bogota",
+): { isoDay: number; hhmm: string; yyyymmdd: string } {
+  const nowMs = Date.now();
+  const parsed = new Date(clientHlc);
+  // Anti-clock-spoofing: if clientHlc drifts more than 24h from server time, enforce server clock!
+  const useServerNow =
+    Number.isNaN(parsed.getTime()) || Math.abs(parsed.getTime() - nowMs) > MAX_CLOCK_DRIFT_MS;
+  const date = useServerNow ? new Date(nowMs) : parsed;
+  const tz = timeZone && timeZone.trim() ? timeZone.trim() : "America/Bogota";
+
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      weekday: "short",
+      hour12: false,
+    }).formatToParts(date);
+
+    const get = (type: Intl.DateTimeFormatPartTypes) =>
+      parts.find((p) => p.type === type)?.value ?? "";
+
+    const rawHour = get("hour");
+    const hh = rawHour === "24" ? "00" : rawHour.padStart(2, "0");
+    const mm = get("minute").padStart(2, "0");
+    const yyyy = get("year");
+    const mo = get("month").padStart(2, "0");
+    const dd = get("day").padStart(2, "0");
+    const isoDay = WEEKDAY_TO_ISO[get("weekday")] ?? 1;
+
+    return { isoDay, hhmm: `${hh}:${mm}`, yyyymmdd: `${yyyy}-${mo}-${dd}` };
+  } catch {
+    const jsDay = date.getDay();
+    const isoDay = jsDay === 0 ? 7 : jsDay;
+    const hh = String(date.getHours()).padStart(2, "0");
+    const mm = String(date.getMinutes()).padStart(2, "0");
+    const yyyy = date.getFullYear();
+    const mo = String(date.getMonth() + 1).padStart(2, "0");
+    const dd = String(date.getDate()).padStart(2, "0");
+    return { isoDay, hhmm: `${hh}:${mm}`, yyyymmdd: `${yyyy}-${mo}-${dd}` };
+  }
 }
 
 async function loadActiveBranchPromotions(client: DbClient, branchId: string): Promise<PromotionRule[]> {
@@ -72,7 +161,7 @@ async function loadActiveBranchPromotions(client: DbClient, branchId: string): P
     scopeType: r.scope_type,
     applicationMode: r.application_mode ?? "automatic",
     targetId: r.target_id,
-    daysOfWeek: r.days_of_week,
+    daysOfWeek: Array.isArray(r.days_of_week) ? r.days_of_week.map(Number) : null,
     startTime: r.start_time,
     endTime: r.end_time,
     validFrom: r.valid_from,
@@ -198,17 +287,32 @@ async function voidOrderItemInTx(
   reason: string,
   branchId: string,
   userId: string,
+  options?: { allowClosedSubAccount?: boolean },
 ): Promise<string | null> {
-  const itemRes = await client.query<{ sub_account_id: string; status: string }>(
-    `SELECT sub_account_id, status FROM order_items WHERE id = $1`,
-    [orderItemId],
+  const itemRes = await client.query<{ sub_account_id: string; status: string; sub_status: string }>(
+    `SELECT oi.sub_account_id, oi.status, sa.status AS sub_status
+     FROM order_items oi
+     JOIN sub_accounts sa ON sa.id = oi.sub_account_id
+     WHERE oi.id = $1 AND oi.branch_id = $2 AND sa.branch_id = $2
+     FOR UPDATE`,
+    [orderItemId, branchId],
   );
   const item = itemRes.rows[0];
-  if (!item || item.status === "voided") return null;
+  if (!item) {
+    throw new SyncRejectionError("ORDER_ITEM_NOT_FOUND", "Ítem de orden no encontrado en esta sucursal.");
+  }
+  if (item.status === "voided") return null;
+  if (!options?.allowClosedSubAccount && item.sub_status !== "open") {
+    throw new SyncRejectionError(
+      "SUB_ACCOUNT_CLOSED",
+      "No se puede anular un producto de una cuenta ya pagada o cerrada.",
+    );
+  }
 
   await client.query(
-    `UPDATE order_items SET status = 'voided', void_reason = $2, voided_by = $3 WHERE id = $1`,
-    [orderItemId, reason, userId],
+    `UPDATE order_items SET status = 'voided', void_reason = $3, voided_by = $4
+     WHERE id = $1 AND branch_id = $2`,
+    [orderItemId, branchId, reason, userId],
   );
 
   // Compensating reversal in immutable inventory_ledger
@@ -222,22 +326,23 @@ async function voidOrderItemInTx(
     `SELECT inventory_item_id, quantity_delta_base::text, nominal_qty_base::text,
             pour_loss_qty_base::text, unit_cost_base::text
      FROM inventory_ledger
-     WHERE reference_type = 'order_item' AND reference_id = $1 AND movement_type = 'sale'`,
-    [orderItemId],
+     WHERE branch_id = $2 AND reference_type = 'order_item' AND reference_id = $1 AND movement_type = 'sale'`,
+    [orderItemId, branchId],
   );
 
   for (const row of origLedger.rows) {
     const restoreDelta = Math.abs(Number(row.quantity_delta_base));
     const inv = await client.query<{ current_stock_base: string }>(
-      `SELECT current_stock_base::text FROM inventory_items WHERE id = $1 FOR UPDATE`,
-      [row.inventory_item_id],
+      `SELECT current_stock_base::text FROM inventory_items WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+      [row.inventory_item_id, branchId],
     );
+    if (!inv.rows[0]) continue;
     const nextStock =
-      Math.round((Number(inv.rows[0]?.current_stock_base ?? "0") + restoreDelta) * 1000) / 1000;
+      Math.round((Number(inv.rows[0].current_stock_base ?? "0") + restoreDelta) * 1000) / 1000;
 
     await client.query(
-      `UPDATE inventory_items SET current_stock_base = $2, updated_at = now() WHERE id = $1`,
-      [row.inventory_item_id, nextStock],
+      `UPDATE inventory_items SET current_stock_base = $3, updated_at = now() WHERE id = $1 AND branch_id = $2`,
+      [row.inventory_item_id, branchId, nextStock],
     );
 
     await client.query(
@@ -262,19 +367,80 @@ async function voidOrderItemInTx(
         nextStock,
         Number(row.unit_cost_base),
         orderItemId,
-        `Reversión anulación: ${reason}`,
+        `Reversión anulación: ${reason}`.slice(0, 200),
         userId,
         generateUuidV7(),
       ],
     );
   }
 
+  // Only void PENDING ally settlements — never tamper with already SETTLED payouts!
   await client.query(
-    `UPDATE ally_settlement_entries SET status = 'voided' WHERE order_item_id = $1`,
-    [orderItemId],
+    `UPDATE ally_settlement_entries
+     SET status = 'voided'
+     WHERE order_item_id = $1 AND branch_id = $2 AND status = 'pending'`,
+    [orderItemId, branchId],
   );
 
   return item.sub_account_id;
+}
+
+async function reevaluateSubAccountAutomaticPromotions(
+  client: DbClient,
+  branchId: string,
+  subAccountId: string,
+  clientHlc: string,
+): Promise<void> {
+  const branchRes = await client.query<{ feature_flags: BranchFeatureFlags | null; timezone: string | null }>(
+    `SELECT feature_flags, timezone FROM branches WHERE id = $1`,
+    [branchId],
+  );
+  const featureFlags: BranchFeatureFlags = {
+    ...DEFAULT_BRANCH_FEATURE_FLAGS,
+    ...(branchRes.rows[0]?.feature_flags ?? {}),
+  };
+
+  // Reset automatic promotion discounts (preserve manual price overrides & manual_at_checkout promos)
+  await client.query(
+    `UPDATE order_items oi
+     SET promotion_rule_id = NULL,
+         discount_amount = 0,
+         line_total = oi.unit_price_snap * oi.quantity
+     WHERE oi.sub_account_id = $1
+       AND oi.branch_id = $2
+       AND oi.status = 'active'
+       AND oi.adjustment_reason IS NULL
+       AND (
+         oi.promotion_rule_id IS NULL
+         OR NOT EXISTS (
+           SELECT 1 FROM promotion_rules pr
+           WHERE pr.id = oi.promotion_rule_id AND pr.application_mode = 'manual_at_checkout'
+         )
+       )`,
+    [subAccountId, branchId],
+  );
+
+  if (!featureFlags.enablePromotions) return;
+
+  const activeRules = await loadActiveBranchPromotions(client, branchId);
+  if (activeRules.length === 0) return;
+
+  const clock = getBranchClock(clientHlc, branchRes.rows[0]?.timezone ?? "America/Bogota");
+  const eligibleAuto = activeRules.filter(
+    (r) =>
+      (r.applicationMode ?? "automatic") === "automatic" &&
+      isPromotionEligibleAt(r, {
+        isoDayOfWeek: clock.isoDay,
+        currentTimeHHMM: clock.hhmm,
+        currentDateYYYYMMDD: clock.yyyymmdd,
+      }),
+  );
+
+  for (const rule of eligibleAuto) {
+    await applyPromotionRuleToSubAccount(client, subAccountId, rule, {
+      skipManualPromoLines: true,
+    });
+  }
 }
 
 async function getActiveCashShiftId(client: DbClient, branchId: string, fallbackUserId: string): Promise<string> {
@@ -299,7 +465,10 @@ async function getActiveCashShiftId(client: DbClient, branchId: string, fallback
  * inventory_ledger, ally settlements, payments, and Lista Blanca/Lista Negra credit guard.
  */
 export class PostgresSyncRepository implements ISyncRepository {
-  async processCommandIdempotently(command: OfflineSyncCommand): Promise<SyncCommandReceipt> {
+  async processCommandIdempotently(
+    command: OfflineSyncCommand,
+    actor?: SyncActorContext,
+  ): Promise<SyncCommandReceipt> {
     return withTransaction(async (client) => {
       const insertCheck = await client.query(
         `INSERT INTO sync_processed_events (idempotency_key, branch_id, device_id, command_type, client_hlc, result_status)
@@ -326,14 +495,29 @@ export class PostgresSyncRepository implements ISyncRepository {
 
       switch (command.commandType) {
         case "OPEN_TABLE_SESSION": {
-          const tableSessionId = String(payload.tableSessionId ?? generateUuidV7());
-          const diningTableId = payload.diningTableId ? String(payload.diningTableId) : null;
-          const initialSubAccountId = String(payload.subAccountId ?? generateUuidV7());
+          const tableSessionId = payload.tableSessionId
+            ? requireUuid(payload.tableSessionId, "tableSessionId")
+            : generateUuidV7();
+          const diningTableId = optionalUuid(payload.diningTableId, "diningTableId");
+          const initialSubAccountId = payload.subAccountId
+            ? requireUuid(payload.subAccountId, "subAccountId")
+            : generateUuidV7();
           const label = String(payload.label ?? "Cuenta 1").trim().slice(0, 60) || "Cuenta 1";
           const description =
             typeof payload.description === "string" && payload.description.trim()
               ? payload.description.trim().slice(0, 140)
               : null;
+
+          if (diningTableId) {
+            const tableOwn = await client.query(
+              `SELECT 1 FROM dining_tables WHERE id = $1 AND branch_id = $2 AND is_active = true`,
+              [diningTableId, command.branchId],
+            );
+            if (tableOwn.rows.length === 0) {
+              throw new SyncRejectionError("INVALID_TABLE", "La mesa no pertenece a esta sucursal.");
+            }
+          }
+
           const shiftId = await getActiveCashShiftId(client, command.branchId, command.userId);
 
           await client.query(
@@ -353,13 +537,26 @@ export class PostgresSyncRepository implements ISyncRepository {
         }
 
         case "CREATE_SUB_ACCOUNT": {
-          const subAccountId = String(payload.subAccountId ?? generateUuidV7());
-          const tableSessionId = String(payload.tableSessionId);
+          const subAccountId = payload.subAccountId
+            ? requireUuid(payload.subAccountId, "subAccountId")
+            : generateUuidV7();
+          const tableSessionId = requireUuid(payload.tableSessionId, "tableSessionId");
           const label = String(payload.label ?? "Cuenta nueva").trim().slice(0, 60) || "Cuenta nueva";
           const description =
             typeof payload.description === "string" && payload.description.trim()
               ? payload.description.trim().slice(0, 140)
               : null;
+
+          const sessOwn = await client.query<{ status: string }>(
+            `SELECT status FROM table_sessions WHERE id = $1 AND branch_id = $2`,
+            [tableSessionId, command.branchId],
+          );
+          if (!sessOwn.rows[0] || sessOwn.rows[0].status !== "open") {
+            throw new SyncRejectionError(
+              "TABLE_SESSION_NOT_OPEN",
+              "La sesión de mesa no existe o ya está cerrada en esta sucursal.",
+            );
+          }
 
           await client.query(
             `INSERT INTO sub_accounts (id, branch_id, table_session_id, label, description, status)
@@ -371,7 +568,7 @@ export class PostgresSyncRepository implements ISyncRepository {
         }
 
         case "UPDATE_SUB_ACCOUNT": {
-          const subAccountId = String(payload.subAccountId);
+          const subAccountId = requireUuid(payload.subAccountId, "subAccountId");
           const nextLabel =
             typeof payload.label === "string" && payload.label.trim()
               ? payload.label.trim().slice(0, 60)
@@ -395,13 +592,10 @@ export class PostgresSyncRepository implements ISyncRepository {
         }
 
         case "DELETE_SUB_ACCOUNT": {
-          const subAccountId = String(payload.subAccountId);
+          const subAccountId = requireUuid(payload.subAccountId, "subAccountId");
           const mode = (payload.mode as "empty_only" | "move_items" | "void_items" | undefined) ?? "empty_only";
-          const targetSubAccountId =
-            typeof payload.targetSubAccountId === "string" && payload.targetSubAccountId.trim()
-              ? payload.targetSubAccountId.trim()
-              : null;
-          const reason = String(payload.reason ?? "Cuenta eliminada en POS");
+          const targetSubAccountId = optionalUuid(payload.targetSubAccountId, "targetSubAccountId");
+          const reason = String(payload.reason ?? "Cuenta eliminada en POS").slice(0, 200);
 
           const subRes = await client.query<{
             status: string;
@@ -499,34 +693,37 @@ export class PostgresSyncRepository implements ISyncRepository {
         }
 
         case "ADD_ORDER_ITEM": {
-          const orderItemId = String(payload.orderItemId ?? generateUuidV7());
-          let subAccountId = String(payload.subAccountId);
-          const presentationId = String(payload.presentationId);
-          const quantity = Math.max(1, Math.trunc(Number(payload.quantity ?? 1)));
-          const forcedPromotionRuleId =
-            typeof payload.forcedPromotionRuleId === "string" && payload.forcedPromotionRuleId.trim()
-              ? payload.forcedPromotionRuleId.trim()
-              : null;
-          const comboTemplateId =
-            typeof payload.comboTemplateId === "string" && payload.comboTemplateId.trim()
-              ? payload.comboTemplateId.trim()
-              : null;
+          const orderItemId = payload.orderItemId
+            ? requireUuid(payload.orderItemId, "orderItemId")
+            : generateUuidV7();
+          let subAccountId = requireUuid(payload.subAccountId, "subAccountId");
+          const presentationId = requireUuid(payload.presentationId, "presentationId");
+          const quantity = requirePositiveInt(payload.quantity ?? 1, "quantity", 500);
+          const forcedPromotionRuleId = optionalUuid(payload.forcedPromotionRuleId, "forcedPromotionRuleId");
+          const comboTemplateId = optionalUuid(payload.comboTemplateId, "comboTemplateId");
 
-          // Check sub-account status for multi-tablet offline conflict safety
+          // Strictly verify sub-account belongs to THIS branch!
           const subRes = await client.query<{ status: string; table_session_id: string }>(
-            `SELECT status, table_session_id FROM sub_accounts WHERE id = $1`,
-            [subAccountId],
+            `SELECT status, table_session_id FROM sub_accounts WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+            [subAccountId, command.branchId],
           );
+          if (!subRes.rows[0]) {
+            throw new SyncRejectionError("SUB_ACCOUNT_NOT_FOUND", "Sub-cuenta no encontrada en esta sucursal.");
+          }
 
           let conflictFlagged = false;
-          if (subRes.rows[0] && subRes.rows[0].status !== "open") {
+          if (subRes.rows[0].status !== "open") {
             // Conflict recovery: another tablet already closed this sub-account while offline.
-            // Never lose the drink — create a recovery sub-account and flag conflict!
+            // Never lose the drink — create a recovery sub-account AND reopen the table session so it is visible in POS!
             const recoveryId = generateUuidV7();
             await client.query(
               `INSERT INTO sub_accounts (id, branch_id, table_session_id, label, status)
                VALUES ($1, $2, $3, 'Ajuste Offline (Conflicto)', 'open')`,
               [recoveryId, command.branchId, subRes.rows[0].table_session_id],
+            );
+            await client.query(
+              `UPDATE table_sessions SET status = 'open', closed_at = NULL WHERE id = $1 AND branch_id = $2`,
+              [subRes.rows[0].table_session_id, command.branchId],
             );
             subAccountId = recoveryId;
             conflictFlagged = true;
@@ -549,21 +746,25 @@ export class PostgresSyncRepository implements ISyncRepository {
             product_kind: ProductKind;
             category_id: string;
             feature_flags: BranchFeatureFlags | null;
+            timezone: string | null;
           }>(
             `SELECT
                pp.id, pp.menu_product_id, pp.name, pp.presentation_group, pp.sale_price::text,
                COALESCE(pp.ally_id, mp.ally_id) AS ally_id, pp.ally_payout_amount::text,
-               mp.name AS product_name, mp.product_kind, mp.category_id, b.feature_flags
+               mp.name AS product_name, mp.product_kind, mp.category_id, b.feature_flags, b.timezone
              FROM product_presentations pp
              JOIN menu_products mp ON mp.id = pp.menu_product_id
              JOIN branches b ON b.id = pp.branch_id
-             WHERE pp.id = $1 AND pp.branch_id = $2`,
+             WHERE pp.id = $1 AND pp.branch_id = $2 AND pp.is_active = true AND mp.is_active = true`,
             [presentationId, command.branchId],
           );
 
           const pres = presRes.rows[0];
           if (!pres) {
-            throw new Error(`Presentation ${presentationId} not found in branch ${command.branchId}`);
+            throw new SyncRejectionError(
+              "PRESENTATION_NOT_FOUND",
+              `Presentación ${presentationId} no encontrada o archivada en esta sucursal.`,
+            );
           }
 
           const recipesRes = await client.query<{
@@ -662,7 +863,7 @@ export class PostgresSyncRepository implements ISyncRepository {
             : Number(pres.ally_payout_amount);
 
           let activeRules: PromotionRule[] = [];
-          const clock = getBranchClock(command.clientHlc);
+          const clock = getBranchClock(command.clientHlc, pres.timezone ?? "America/Bogota");
 
           if (!comboTemplate && featureFlags.enablePromotions) {
             activeRules = await loadActiveBranchPromotions(client, command.branchId);
@@ -846,23 +1047,28 @@ export class PostgresSyncRepository implements ISyncRepository {
         }
 
         case "ADD_CUSTOM_CHARGE": {
-          const orderItemId = String(payload.orderItemId ?? generateUuidV7());
-          let subAccountId = String(payload.subAccountId);
-          const description = String(payload.description ?? "").trim();
-          const categoryLabel = String(payload.categoryLabel ?? "Cargo adicional").trim() || "Cargo adicional";
-          const quantity = Math.max(1, Number(payload.quantity ?? 1));
-          const unitAmount = Number(payload.amount ?? 0);
+          const orderItemId = payload.orderItemId
+            ? requireUuid(payload.orderItemId, "orderItemId")
+            : generateUuidV7();
+          let subAccountId = requireUuid(payload.subAccountId, "subAccountId");
+          const description = String(payload.description ?? "").trim().slice(0, 140);
+          const categoryLabel = (String(payload.categoryLabel ?? "Cargo adicional").trim() || "Cargo adicional").slice(0, 60);
+          const quantity = requirePositiveInt(payload.quantity ?? 1, "quantity", 500);
+          const unitAmount = requireFiniteMoney(payload.amount, "amount");
 
-          if (!description || !Number.isFinite(unitAmount) || unitAmount <= 0) {
-            throw new Error("INVALID_CUSTOM_CHARGE");
+          if (!description) {
+            throw new SyncRejectionError("INVALID_CUSTOM_CHARGE", "La descripción del cargo adicional es obligatoria.");
           }
 
           let conflictFlagged = false;
           const subRes = await client.query<{ status: string; table_session_id: string }>(
-            `SELECT status, table_session_id FROM sub_accounts WHERE id = $1 FOR UPDATE`,
-            [subAccountId],
+            `SELECT status, table_session_id FROM sub_accounts WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+            [subAccountId, command.branchId],
           );
-          if (subRes.rows[0] && subRes.rows[0].status !== "open") {
+          if (!subRes.rows[0]) {
+            throw new SyncRejectionError("SUB_ACCOUNT_NOT_FOUND", "Sub-cuenta no encontrada en esta sucursal.");
+          }
+          if (subRes.rows[0].status !== "open") {
             const recoverySubId = generateUuidV7();
             await client.query(
               `INSERT INTO sub_accounts (id, branch_id, table_session_id, label, status)
@@ -870,11 +1076,15 @@ export class PostgresSyncRepository implements ISyncRepository {
               [recoverySubId, command.branchId, subRes.rows[0].table_session_id],
             );
             await client.query(
-              `UPDATE table_sessions SET status = 'open', closed_at = NULL WHERE id = $1`,
-              [subRes.rows[0].table_session_id],
+              `UPDATE table_sessions SET status = 'open', closed_at = NULL WHERE id = $1 AND branch_id = $2`,
+              [subRes.rows[0].table_session_id, command.branchId],
             );
             subAccountId = recoverySubId;
             conflictFlagged = true;
+            await client.query(
+              `UPDATE sync_processed_events SET result_status = 'conflict_flagged' WHERE idempotency_key = $1`,
+              [command.idempotencyKey],
+            );
           }
 
           const lineTotal = Math.round(unitAmount * quantity * 100) / 100;
@@ -920,8 +1130,8 @@ export class PostgresSyncRepository implements ISyncRepository {
         }
 
         case "VOID_ORDER_ITEM": {
-          const orderItemId = String(payload.orderItemId);
-          const reason = String(payload.reason ?? "Anulación en POS");
+          const orderItemId = requireUuid(payload.orderItemId, "orderItemId");
+          const reason = String(payload.reason ?? "Anulación en POS").slice(0, 200);
 
           const affectedSubAccountId = await voidOrderItemInTx(
             client,
@@ -931,25 +1141,52 @@ export class PostgresSyncRepository implements ISyncRepository {
             command.userId,
           );
           if (affectedSubAccountId) {
+            // Re-evaluate accumulated promotions so voiding 1 item from a 3x2 bundle removes unearned freebies
+            await reevaluateSubAccountAutomaticPromotions(
+              client,
+              command.branchId,
+              affectedSubAccountId,
+              command.clientHlc,
+            );
             await recalculateSubAccountTotals(client, affectedSubAccountId);
           }
           break;
         }
 
         case "MOVE_ORDER_ITEM": {
-          const orderItemId = String(payload.orderItemId);
-          const toSubAccountId = String(payload.toSubAccountId);
+          const orderItemId = requireUuid(payload.orderItemId, "orderItemId");
+          const toSubAccountId = requireUuid(payload.toSubAccountId, "toSubAccountId");
 
-          const itemRes = await client.query<{ sub_account_id: string }>(
-            `SELECT sub_account_id FROM order_items WHERE id = $1 AND status = 'active'`,
-            [orderItemId],
+          const itemRes = await client.query<{ sub_account_id: string; sub_status: string }>(
+            `SELECT oi.sub_account_id, sa.status AS sub_status
+             FROM order_items oi
+             JOIN sub_accounts sa ON sa.id = oi.sub_account_id
+             WHERE oi.id = $1 AND oi.branch_id = $2 AND oi.status = 'active'
+             FOR UPDATE`,
+            [orderItemId, command.branchId],
           );
-          const fromSubAccountId = itemRes.rows[0]?.sub_account_id;
-          if (!fromSubAccountId || fromSubAccountId === toSubAccountId) break;
+          const src = itemRes.rows[0];
+          if (!src) {
+            throw new SyncRejectionError("ORDER_ITEM_NOT_FOUND", "Ítem no encontrado en esta sucursal.");
+          }
+          if (src.sub_status !== "open") {
+            throw new SyncRejectionError("SUB_ACCOUNT_CLOSED", "No se pueden mover ítems de una cuenta cerrada.");
+          }
+          const fromSubAccountId = src.sub_account_id;
+          if (fromSubAccountId === toSubAccountId) break;
 
-          await client.query(`UPDATE order_items SET sub_account_id = $2 WHERE id = $1`, [
+          const destRes = await client.query<{ status: string }>(
+            `SELECT status FROM sub_accounts WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+            [toSubAccountId, command.branchId],
+          );
+          if (!destRes.rows[0] || destRes.rows[0].status !== "open") {
+            throw new SyncRejectionError("TARGET_SUB_ACCOUNT_CLOSED", "La sub-cuenta destino no existe o ya está cerrada.");
+          }
+
+          await client.query(`UPDATE order_items SET sub_account_id = $2 WHERE id = $1 AND branch_id = $3`, [
             orderItemId,
             toSubAccountId,
+            command.branchId,
           ]);
           await client.query(
             `INSERT INTO order_item_transfers (id, order_item_id, from_sub_account_id, to_sub_account_id, moved_by, idempotency_key)
@@ -964,22 +1201,40 @@ export class PostgresSyncRepository implements ISyncRepository {
         }
 
         case "ADJUST_ORDER_ITEM_PRICE": {
-          // Courtesy ($0), 50% off, or custom price override — preserves unit_price_snap & inventory ledger!
-          const orderItemId = String(payload.orderItemId);
-          const newLineTotal = Math.max(0, Number(payload.newLineTotal ?? 0));
-          const reason = String(payload.reason ?? "Ajuste de precio / Cortesía");
+          // Courtesy ($0), 50% off, or custom price override — restricted to Admin/Cashier and OPEN sub-accounts!
+          if (actor && actor.role === "waiter") {
+            throw new SyncRejectionError(
+              "INSUFFICIENT_ROLE_FOR_DISCOUNT",
+              "Solo un Administrador o Cajero puede aplicar cortesías o ajustes manuales de precio.",
+            );
+          }
+          const orderItemId = requireUuid(payload.orderItemId, "orderItemId");
+          const newLineTotal = requireFiniteMoney(payload.newLineTotal ?? 0, "newLineTotal", { allowZero: true });
+          const reason = String(payload.reason ?? "Ajuste de precio / Cortesía").slice(0, 200);
 
           const itemRes = await client.query<{
             sub_account_id: string;
             unit_price_snap: string;
             quantity: number;
+            sub_status: string;
           }>(
-            `SELECT sub_account_id, unit_price_snap::text, quantity
-             FROM order_items WHERE id = $1 AND status = 'active'`,
-            [orderItemId],
+            `SELECT oi.sub_account_id, oi.unit_price_snap::text, oi.quantity, sa.status AS sub_status
+             FROM order_items oi
+             JOIN sub_accounts sa ON sa.id = oi.sub_account_id
+             WHERE oi.id = $1 AND oi.branch_id = $2 AND oi.status = 'active'
+             FOR UPDATE`,
+            [orderItemId, command.branchId],
           );
           const item = itemRes.rows[0];
-          if (!item) break;
+          if (!item) {
+            throw new SyncRejectionError("ORDER_ITEM_NOT_FOUND", "Ítem no encontrado en esta sucursal.");
+          }
+          if (item.sub_status !== "open") {
+            throw new SyncRejectionError(
+              "SUB_ACCOUNT_CLOSED",
+              "No se puede modificar el precio de un ítem en una cuenta ya cerrada.",
+            );
+          }
 
           const gross = Number(item.unit_price_snap) * item.quantity;
           const clampedNet = Math.min(gross, Math.round(newLineTotal * 100) / 100);
@@ -991,8 +1246,8 @@ export class PostgresSyncRepository implements ISyncRepository {
                  line_total = $3,
                  adjustment_reason = $4,
                  adjusted_by = $5
-             WHERE id = $1`,
-            [orderItemId, discount, clampedNet, reason, command.userId],
+             WHERE id = $1 AND branch_id = $6`,
+            [orderItemId, discount, clampedNet, reason, command.userId, command.branchId],
           );
           await recalculateSubAccountTotals(client, item.sub_account_id);
           break;
@@ -1000,12 +1255,22 @@ export class PostgresSyncRepository implements ISyncRepository {
 
         case "APPLY_PROMOTION_TO_SUB_ACCOUNT": {
           // Applies a conditional/manual promotion at checkout (e.g. Women's Month 3x2 for tables with women)
-          const subAccountId = String(payload.subAccountId);
-          const promotionRuleId = String(payload.promotionRuleId);
+          const subAccountId = requireUuid(payload.subAccountId, "subAccountId");
+          const promotionRuleId = requireUuid(payload.promotionRuleId, "promotionRuleId");
+
+          const subCheck = await client.query<{ status: string }>(
+            `SELECT status FROM sub_accounts WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+            [subAccountId, command.branchId],
+          );
+          if (!subCheck.rows[0] || subCheck.rows[0].status !== "open") {
+            throw new SyncRejectionError("SUB_ACCOUNT_CLOSED", "La sub-cuenta no existe o ya está cerrada.");
+          }
 
           const rules = await loadActiveBranchPromotions(client, command.branchId);
           const rule = rules.find((r) => r.id === promotionRuleId);
-          if (!rule) break;
+          if (!rule) {
+            throw new SyncRejectionError("PROMOTION_NOT_FOUND", "Promoción no encontrada o inactiva.");
+          }
 
           await applyPromotionRuleToSubAccount(client, subAccountId, rule);
           await recalculateSubAccountTotals(client, subAccountId);
@@ -1013,48 +1278,95 @@ export class PostgresSyncRepository implements ISyncRepository {
         }
 
         case "RECORD_PAYMENT": {
-          const paymentId = String(payload.paymentId ?? generateUuidV7());
-          const subAccountId = payload.subAccountId ? String(payload.subAccountId) : null;
-          const customerId = payload.customerId ? String(payload.customerId) : null;
-          const paymentMethodId = String(payload.paymentMethodId);
+          const paymentId = payload.paymentId
+            ? requireUuid(payload.paymentId, "paymentId")
+            : generateUuidV7();
+          const subAccountId = optionalUuid(payload.subAccountId, "subAccountId");
+          const customerId = optionalUuid(payload.customerId, "customerId");
+          const paymentMethodId = requireUuid(payload.paymentMethodId, "paymentMethodId");
           const purpose = (payload.paymentPurpose === "credit_repayment"
             ? "credit_repayment"
             : "sale_payment") as "sale_payment" | "credit_repayment";
-          const amount = Number(payload.amount);
-          const referenceCode = payload.referenceCode ? String(payload.referenceCode) : null;
-          const shiftId = await getActiveCashShiftId(client, command.branchId, command.userId);
+          const amount = requireFiniteMoney(payload.amount, "amount", {
+            allowZero: purpose === "sale_payment",
+          });
+          const referenceCode = payload.referenceCode ? String(payload.referenceCode).slice(0, 120) : null;
 
-          if (amount > 0) {
-            await client.query(
-              `INSERT INTO payments (
-                 id, branch_id, cash_shift_id, sub_account_id, customer_id,
-                 payment_method_id, payment_purpose, amount, received_by, reference_code, idempotency_key
-               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-              [
-                paymentId,
-                command.branchId,
-                shiftId,
-                subAccountId,
-                customerId,
-                paymentMethodId,
-                purpose,
-                amount,
-                command.userId,
-                referenceCode,
-                command.idempotencyKey,
-              ],
-            );
+          // Strictly verify payment method belongs to THIS branch and is active
+          const pmCheck = await client.query(
+            `SELECT 1 FROM payment_methods WHERE id = $1 AND branch_id = $2 AND is_active = true`,
+            [paymentMethodId, command.branchId],
+          );
+          if (pmCheck.rows.length === 0) {
+            throw new SyncRejectionError("INVALID_PAYMENT_METHOD", "Medio de pago no pertenece a esta sucursal.");
           }
 
-          if (purpose === "sale_payment" && subAccountId) {
-            const sub = await client.query<{ total_amount: string; paid_amount: string; credit_amount: string }>(
-              `SELECT total_amount::text, paid_amount::text, credit_amount::text
-               FROM sub_accounts WHERE id = $1 FOR UPDATE`,
-              [subAccountId],
+          const shiftId = await getActiveCashShiftId(client, command.branchId, command.userId);
+
+          if (purpose === "sale_payment") {
+            if (!subAccountId) {
+              throw new SyncRejectionError("SUB_ACCOUNT_REQUIRED", "subAccountId es requerido para pagos de venta.");
+            }
+            const sub = await client.query<{
+              status: string;
+              total_amount: string;
+              paid_amount: string;
+              credit_amount: string;
+            }>(
+              `SELECT status, total_amount::text, paid_amount::text, credit_amount::text
+               FROM sub_accounts WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+              [subAccountId, command.branchId],
             );
-            const total = Number(sub.rows[0]?.total_amount ?? "0");
-            const nextPaid = Number(sub.rows[0]?.paid_amount ?? "0") + amount;
-            const credit = Number(sub.rows[0]?.credit_amount ?? "0");
+            const subRow = sub.rows[0];
+            if (!subRow) {
+              throw new SyncRejectionError("SUB_ACCOUNT_NOT_FOUND", "Sub-cuenta no encontrada en esta sucursal.");
+            }
+            if (subRow.status !== "open") {
+              throw new SyncRejectionError(
+                "SUB_ACCOUNT_ALREADY_CLOSED",
+                "Esta sub-cuenta ya fue cobrada o cerrada; pago duplicado prevenido.",
+              );
+            }
+
+            const total = Number(subRow.total_amount ?? "0");
+            const prevPaid = Number(subRow.paid_amount ?? "0");
+            const credit = Number(subRow.credit_amount ?? "0");
+            const remaining = Math.max(0, Math.round((total - prevPaid - credit) * 100) / 100);
+
+            if (remaining > 0.01 && amount <= 0) {
+              throw new SyncRejectionError("INVALID_AMOUNT", "El monto de pago debe ser mayor a $0.");
+            }
+            if (amount > remaining + 0.01) {
+              throw new SyncRejectionError(
+                "AMOUNT_EXCEEDS_BALANCE",
+                `El pago ($${amount}) supera el saldo pendiente de la cuenta ($${remaining}).`,
+              );
+            }
+
+            const appliedAmount = Math.min(amount, remaining);
+            if (appliedAmount > 0) {
+              await client.query(
+                `INSERT INTO payments (
+                   id, branch_id, cash_shift_id, sub_account_id, customer_id,
+                   payment_method_id, payment_purpose, amount, received_by, reference_code, idempotency_key
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                [
+                  paymentId,
+                  command.branchId,
+                  shiftId,
+                  subAccountId,
+                  customerId,
+                  paymentMethodId,
+                  purpose,
+                  appliedAmount,
+                  command.userId,
+                  referenceCode,
+                  command.idempotencyKey,
+                ],
+              );
+            }
+
+            const nextPaid = Math.round((prevPaid + appliedAmount) * 100) / 100;
             const settled = nextPaid + credit >= total - 0.01;
 
             await client.query(
@@ -1065,25 +1377,56 @@ export class PostgresSyncRepository implements ISyncRepository {
                    closed_in_shift_id = CASE WHEN $3 THEN $4 ELSE closed_in_shift_id END,
                    version = version + 1,
                    updated_at = now()
-               WHERE id = $1`,
-              [subAccountId, nextPaid, settled, shiftId],
+               WHERE id = $1 AND branch_id = $5`,
+              [subAccountId, nextPaid, settled, shiftId, command.branchId],
             );
 
             if (settled) {
               await closeSessionIfAllSubAccountsClosed(client, subAccountId);
             }
-          } else if (purpose === "credit_repayment" && customerId) {
+          } else {
+            if (!customerId) {
+              throw new SyncRejectionError("CUSTOMER_REQUIRED", "customerId es requerido para abonos a cartera.");
+            }
             const custRes = await client.query<{ current_debt: string }>(
-              `SELECT current_debt::text FROM customers WHERE id = $1 FOR UPDATE`,
-              [customerId],
+              `SELECT current_debt::text FROM customers WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+              [customerId, command.branchId],
             );
-            const prevDebt = Number(custRes.rows[0]?.current_debt ?? "0");
-            const nextDebt = Math.max(0, Math.round((prevDebt - amount) * 100) / 100);
+            if (!custRes.rows[0]) {
+              throw new SyncRejectionError("CUSTOMER_NOT_FOUND", "Cliente no encontrado en esta sucursal.");
+            }
+            const prevDebt = Number(custRes.rows[0].current_debt ?? "0");
+            if (prevDebt <= 0) {
+              throw new SyncRejectionError("NO_PENDING_DEBT", "El cliente no tiene deuda pendiente.");
+            }
+            if (amount > prevDebt + 0.01) {
+              throw new SyncRejectionError("AMOUNT_EXCEEDS_DEBT", "El abono supera la deuda pendiente del cliente.");
+            }
+            const appliedAmount = Math.min(amount, prevDebt);
+            const nextDebt = Math.max(0, Math.round((prevDebt - appliedAmount) * 100) / 100);
 
-            await client.query(`UPDATE customers SET current_debt = $2, updated_at = now() WHERE id = $1`, [
-              customerId,
-              nextDebt,
-            ]);
+            await client.query(
+              `INSERT INTO payments (
+                 id, branch_id, cash_shift_id, sub_account_id, customer_id,
+                 payment_method_id, payment_purpose, amount, received_by, reference_code, idempotency_key
+               ) VALUES ($1, $2, $3, NULL, $4, $5, 'credit_repayment', $6, $7, $8, $9)`,
+              [
+                paymentId,
+                command.branchId,
+                shiftId,
+                customerId,
+                paymentMethodId,
+                appliedAmount,
+                command.userId,
+                referenceCode,
+                command.idempotencyKey,
+              ],
+            );
+
+            await client.query(
+              `UPDATE customers SET current_debt = $2, updated_at = now() WHERE id = $1 AND branch_id = $3`,
+              [customerId, nextDebt, command.branchId],
+            );
             await client.query(
               `INSERT INTO customer_credit_ledger (
                  id, branch_id, customer_id, cash_shift_id, payment_id,
@@ -1095,7 +1438,7 @@ export class PostgresSyncRepository implements ISyncRepository {
                 customerId,
                 shiftId,
                 paymentId,
-                -amount,
+                -appliedAmount,
                 nextDebt,
                 command.userId,
                 generateUuidV7(),
@@ -1106,10 +1449,13 @@ export class PostgresSyncRepository implements ISyncRepository {
         }
 
         case "CHARGE_SUB_ACCOUNT_CREDIT": {
-          const subAccountId = String(payload.subAccountId);
-          const customerId = String(payload.customerId);
-          const creditAmount = Number(payload.amount);
-          const adminOverride = Boolean(payload.adminOverride);
+          const subAccountId = requireUuid(payload.subAccountId, "subAccountId");
+          const customerId = requireUuid(payload.customerId, "customerId");
+          const creditAmount = requireFiniteMoney(payload.amount, "amount");
+          // CRITICAL RBAC: Only honor adminOverride when the server-authenticated actor is actually an ADMIN!
+          const requestedOverride = Boolean(payload.adminOverride);
+          const isRealAdmin = actor ? actor.role === "admin" : false;
+          const effectiveAdminOverride = requestedOverride && isRealAdmin;
           const shiftId = await getActiveCashShiftId(client, command.branchId, command.userId);
 
           const custRes = await client.query<{
@@ -1122,11 +1468,13 @@ export class PostgresSyncRepository implements ISyncRepository {
             status_reason: string | null;
           }>(
             `SELECT id, branch_id, full_name, credit_status, credit_limit::text, current_debt::text, status_reason
-             FROM customers WHERE id = $1 FOR UPDATE`,
-            [customerId],
+             FROM customers WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+            [customerId, command.branchId],
           );
           const row = custRes.rows[0];
-          if (!row) throw new Error(`Customer ${customerId} not found`);
+          if (!row) {
+            throw new SyncRejectionError("CUSTOMER_NOT_FOUND", "Cliente no encontrado en esta sucursal.");
+          }
 
           const customer: Customer = {
             id: row.id,
@@ -1139,15 +1487,49 @@ export class PostgresSyncRepository implements ISyncRepository {
           };
 
           const decision = evaluateCreditRequest(customer, creditAmount);
-          if (!decision.allowed && !(adminOverride && decision.requiresAdminOverride)) {
-            throw new Error(decision.message);
+          if (!decision.allowed && !(effectiveAdminOverride && decision.requiresAdminOverride)) {
+            throw new SyncRejectionError(decision.code, decision.message);
+          }
+
+          const subRes = await client.query<{
+            status: string;
+            total_amount: string;
+            paid_amount: string;
+            credit_amount: string;
+          }>(
+            `SELECT status, total_amount::text, paid_amount::text, credit_amount::text
+             FROM sub_accounts WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+            [subAccountId, command.branchId],
+          );
+          const subRow = subRes.rows[0];
+          if (!subRow) {
+            throw new SyncRejectionError("SUB_ACCOUNT_NOT_FOUND", "Sub-cuenta no encontrada en esta sucursal.");
+          }
+          if (subRow.status !== "open") {
+            throw new SyncRejectionError(
+              "SUB_ACCOUNT_ALREADY_CLOSED",
+              "Esta sub-cuenta ya fue cerrada y no admite cargos a fiado.",
+            );
+          }
+          const subRemaining =
+            Math.round(
+              (Number(subRow.total_amount ?? "0") -
+                Number(subRow.paid_amount ?? "0") -
+                Number(subRow.credit_amount ?? "0")) *
+                100,
+            ) / 100;
+          if (creditAmount > subRemaining + 0.01) {
+            throw new SyncRejectionError(
+              "CREDIT_EXCEEDS_BALANCE",
+              `El monto a fiar ($${creditAmount}) supera el saldo pendiente de la cuenta ($${Math.max(0, subRemaining)}).`,
+            );
           }
 
           const nextDebt = Math.round((customer.currentDebt + creditAmount) * 100) / 100;
-          await client.query(`UPDATE customers SET current_debt = $2, updated_at = now() WHERE id = $1`, [
-            customerId,
-            nextDebt,
-          ]);
+          await client.query(
+            `UPDATE customers SET current_debt = $2, updated_at = now() WHERE id = $1 AND branch_id = $3`,
+            [customerId, nextDebt, command.branchId],
+          );
 
           await client.query(
             `INSERT INTO customer_credit_ledger (
@@ -1162,17 +1544,13 @@ export class PostgresSyncRepository implements ISyncRepository {
               subAccountId,
               creditAmount,
               nextDebt,
-              String(payload.notes ?? "Fiado desde POS"),
+              String(payload.notes ?? "Fiado desde POS").slice(0, 200),
               command.userId,
               command.idempotencyKey,
             ],
           );
 
-          const subRes = await client.query<{ paid_amount: string }>(
-            `SELECT paid_amount::text FROM sub_accounts WHERE id = $1 FOR UPDATE`,
-            [subAccountId],
-          );
-          const paidAmt = Number(subRes.rows[0]?.paid_amount ?? "0");
+          const paidAmt = Number(subRow.paid_amount ?? "0");
           const nextStatus = paidAmt > 0 ? "partial_credit" : "credit";
 
           await client.query(
@@ -1184,8 +1562,8 @@ export class PostgresSyncRepository implements ISyncRepository {
                  closed_in_shift_id = $5,
                  version = version + 1,
                  updated_at = now()
-             WHERE id = $1`,
-            [subAccountId, customerId, creditAmount, nextStatus, shiftId],
+             WHERE id = $1 AND branch_id = $6`,
+            [subAccountId, customerId, creditAmount, nextStatus, shiftId, command.branchId],
           );
 
           await closeSessionIfAllSubAccountsClosed(client, subAccountId);

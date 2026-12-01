@@ -95,12 +95,47 @@ export function formatHumanStock(params: {
   return null;
 }
 
-export function getCurrentIsoDayAndTime(): {
+const WEEKDAY_ISO: Record<string, number> = {
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+  Sun: 7,
+};
+
+export function getCurrentIsoDayAndTime(timeZone?: string | null): {
   isoDay: number;
   hhmm: string;
   yyyymmdd: string;
 } {
   const now = new Date();
+  if (timeZone && timeZone.trim()) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: timeZone.trim(),
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        weekday: "short",
+        hour12: false,
+      }).formatToParts(now);
+      const get = (t: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === t)?.value ?? "";
+      const rawH = get("hour");
+      const hh = rawH === "24" ? "00" : rawH.padStart(2, "0");
+      const mm = get("minute").padStart(2, "0");
+      return {
+        isoDay: WEEKDAY_ISO[get("weekday")] ?? 1,
+        hhmm: `${hh}:${mm}`,
+        yyyymmdd: `${get("year")}-${get("month").padStart(2, "0")}-${get("day").padStart(2, "0")}`,
+      };
+    } catch {
+      // Fall back to device local time
+    }
+  }
   const jsDay = now.getDay();
   const isoDay = jsDay === 0 ? 7 : jsDay;
   const hh = String(now.getHours()).padStart(2, "0");

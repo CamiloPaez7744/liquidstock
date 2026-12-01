@@ -85,7 +85,10 @@ export function CheckoutModal({
   onChargeCredit,
   onClose,
 }: CheckoutModalProps) {
-  const remaining = Math.max(0, subAccount.totalAmount - subAccount.paidAmount - subAccount.creditAmount);
+  const roundMoney = (value: number) => Math.round(value * 100) / 100;
+  const remaining = roundMoney(
+    Math.max(0, subAccount.totalAmount - subAccount.paidAmount - subAccount.creditAmount),
+  );
   const [mode, setMode] = useState<"pay" | "credit" | "courtesy" | "extra">(initialMode);
   const [extraDescription, setExtraDescription] = useState("");
   const [extraCategoryLabel, setExtraCategoryLabel] = useState("Reposición / Daño");
@@ -93,8 +96,8 @@ export function CheckoutModal({
   const [extraQty, setExtraQty] = useState("1");
   const [extraError, setExtraError] = useState<string | null>(null);
   const [selectedMethodId, setSelectedMethodId] = useState(paymentMethods[0]?.id ?? "");
-  const [payAmount, setPayAmount] = useState(String(Math.round(remaining)));
-  const [cashTendered, setCashTendered] = useState(String(Math.round(remaining)));
+  const [payAmount, setPayAmount] = useState(String(remaining));
+  const [cashTendered, setCashTendered] = useState(String(remaining));
   const [customerSearch, setCustomerSearch] = useState("");
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
@@ -110,8 +113,8 @@ export function CheckoutModal({
 
   // Keep payment amount synchronized whenever a courtesy or manual promotion lowers the balance!
   useEffect(() => {
-    setPayAmount(String(Math.round(remaining)));
-    setCashTendered(String(Math.round(remaining)));
+    setPayAmount(String(remaining));
+    setCashTendered(String(remaining));
   }, [remaining]);
 
   const { isoDay, hhmm, yyyymmdd } = getCurrentIsoDayAndTime();
@@ -174,7 +177,7 @@ export function CheckoutModal({
   const creditEval = selectedCustomer ? evaluateCreditRequest(selectedCustomer, remaining) : null;
 
   const quickBills = [
-    Math.round(remaining),
+    remaining,
     Math.ceil(remaining / 10000) * 10000,
     Math.ceil(remaining / 50000) * 50000,
     100000,
@@ -422,7 +425,7 @@ export function CheckoutModal({
                           }}
                           className="press-response rounded-xl bg-background/80 px-3 py-2 text-xs font-bold tabular-nums text-foreground ring-1 ring-white/10"
                         >
-                          {bill === Math.round(remaining) ? "Exacto" : formatCOP(bill)}
+                          {bill === remaining ? "Exacto" : formatCOP(bill)}
                         </button>
                       ))}
                     </div>
@@ -535,7 +538,7 @@ export function CheckoutModal({
                                 haptics.tap();
                                 void onAdjustItemPrice(
                                   item.id,
-                                  Math.round(gross / 2),
+                                  roundMoney(gross / 2),
                                   "Mitad de precio (50%)",
                                 );
                               }}
@@ -548,7 +551,7 @@ export function CheckoutModal({
                               onClick={() => {
                                 haptics.tap();
                                 setEditingItemId(isEditing ? null : item.id);
-                                setCustomPrice(String(Math.round(item.lineTotal)));
+                                setCustomPrice(String(roundMoney(item.lineTotal)));
                                 setAdjustReason(item.adjustmentReason ?? "Precio especial acordado");
                               }}
                               className="press-response rounded-lg bg-secondary px-2.5 py-1.5 text-xs font-bold text-foreground"

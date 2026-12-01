@@ -29,12 +29,15 @@ export class BranchRealtimeHub {
     }
     set.add(socket);
 
-    socket.on("close", () => {
+    const cleanup = () => {
       set?.delete(socket);
       if (set && set.size === 0) {
         this.clientsByBranch.delete(branchId);
       }
-    });
+    };
+
+    socket.on("close", cleanup);
+    socket.on("error", cleanup);
   }
 
   broadcast(event: BranchRealtimeEvent): void {
@@ -42,10 +45,19 @@ export class BranchRealtimeHub {
     if (!clients || clients.size === 0) return;
 
     const message = JSON.stringify(event);
-    for (const socket of clients) {
+    for (const socket of Array.from(clients)) {
       if (socket.readyState === socket.OPEN) {
-        socket.send(message);
+        try {
+          socket.send(message);
+        } catch {
+          clients.delete(socket);
+        }
+      } else if (socket.readyState === socket.CLOSED || socket.readyState === socket.CLOSING) {
+        clients.delete(socket);
       }
+    }
+    if (clients.size === 0) {
+      this.clientsByBranch.delete(event.branchId);
     }
   }
 

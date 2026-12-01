@@ -18,7 +18,7 @@ import {
 } from "@liquistock/domain";
 
 export interface OutboxRecord extends OfflineSyncCommand {
-  syncStatus: "pending" | "syncing" | "synced" | "conflict";
+  syncStatus: "pending" | "syncing" | "synced" | "conflict" | "rejected";
   attempts: number;
   lastError?: string;
   createdAt: string;

@@ -92,7 +92,7 @@ export function TablesPosView({
   const [subDescDraft, setSubDescDraft] = useState("");
   const [receipt, setReceipt] = useState<DigitalReceiptData | null>(null);
 
-  const { isoDay, hhmm, yyyymmdd } = getCurrentIsoDayAndTime();
+  const { isoDay, hhmm, yyyymmdd } = getCurrentIsoDayAndTime(store.branch?.timezone);
 
   const inventoryMap = useMemo(
     () => new Map(store.inventoryItems.map((i) => [i.id, i])),

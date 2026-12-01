@@ -16,12 +16,35 @@ import {
   requireBranchModulePermission,
   requireBranchRole,
 } from "../../../infrastructure/auth/auth-guard.js";
-import { db, withTransaction } from "../../../infrastructure/db/pool.js";
+import { verifySecret } from "../../../infrastructure/auth/crypto.js";
+import { db, type DbClient, withTransaction } from "../../../infrastructure/db/pool.js";
 import {
   isCloudinaryConfigured,
   uploadImageToCloudinary,
 } from "../../../infrastructure/media/cloudinary.js";
 import { branchHub } from "../../../infrastructure/realtime/branch-hub.js";
+import {
+  boundedMoneyNonNegSchema,
+  boundedQtyPositiveSchema,
+  hhmmTimeSchema,
+  isoDateOnlySchema,
+  matchesImageMagicBytes,
+  requireValidUuid,
+  safeImageUrlSchema,
+} from "../validation.js";
+
+async function assertBelongsToBranch(
+  client: DbClient,
+  table: "categories" | "allies" | "menu_products" | "product_presentations",
+  id: string,
+  branchId: string,
+): Promise<boolean> {
+  const res = await client.query(
+    `SELECT 1 FROM ${table} WHERE id = $1 AND branch_id = $2 LIMIT 1`,
+    [id, branchId],
+  );
+  return res.rows.length > 0;
+}
 
 const moduleAccessLevelSchema = z.enum(["none", "view", "edit"]);
 const roleModulePermissionsPatchSchema = z
@@ -57,91 +80,108 @@ const productCreateSchema = z.object({
   categoryId: z.string().uuid(),
   name: z.string().min(1).max(120),
   shortLabel: z.string().max(30).optional().nullable(),
-  imageUrl: z.string().max(500).optional().nullable(),
+  imageUrl: safeImageUrlSchema.optional().nullable(),
   editionTag: z.string().max(32).optional().nullable(),
   productKind: z.enum(["standard", "combo", "third_party_ally"]).default("standard"),
   allyId: z.string().uuid().optional().nullable(),
-  availableFrom: z.string().optional().nullable(),
-  availableUntil: z.string().optional().nullable(),
+  availableFrom: hhmmTimeSchema.optional().nullable().or(z.literal("")),
+  availableUntil: hhmmTimeSchema.optional().nullable().or(z.literal("")),
   isAvailable: z.boolean().default(true),
 });
 
 const recipeInputSchema = z.object({
   inventoryItemId: z.string().uuid(),
   displayUnit: z.enum(["ml", "oz", "L", "g", "kg", "unit"]),
-  displayQuantity: z.number().positive(),
-  pourLossPercent: z.number().min(0).max(100).default(0),
-  fixedLossBase: z.number().min(0).default(0),
+  displayQuantity: boundedQtyPositiveSchema,
+  pourLossPercent: z.number().finite().min(0).max(100).default(0),
+  fixedLossBase: z.number().finite().min(0).max(100_000).default(0),
 });
+
+const presentationGroupEnum = z.enum([
+  "vaso",
+  "pinta",
+  "jarra",
+  "jirafa",
+  "shot",
+  "trago",
+  "coctel",
+  "botella",
+  "lata",
+  "combo",
+  "comida",
+  "otro",
+]);
 
 const presentationCreateSchema = z.object({
   menuProductId: z.string().uuid(),
   name: z.string().min(1).max(100),
   shortLabel: z.string().max(24).optional().nullable(),
-  presentationGroup: z.enum([
-    "vaso",
-    "pinta",
-    "jarra",
-    "jirafa",
-    "shot",
-    "trago",
-    "coctel",
-    "botella",
-    "lata",
-    "combo",
-    "comida",
-    "otro",
-  ]),
-  imageUrl: z.string().max(500).optional().nullable(),
-  salePrice: z.number().min(0),
+  presentationGroup: presentationGroupEnum,
+  imageUrl: safeImageUrlSchema.optional().nullable(),
+  salePrice: boundedMoneyNonNegSchema,
   allyId: z.string().uuid().optional().nullable(),
-  allyPayoutAmount: z.number().min(0).default(0),
+  allyPayoutAmount: boundedMoneyNonNegSchema.default(0),
   isAvailable: z.boolean().default(true),
   recipes: z.array(recipeInputSchema).default([]),
 });
 
 const operatingScheduleSlotSchema = z.object({
   daysOfWeek: z.array(z.number().int().min(1).max(7)).default([1, 2, 3, 4, 5, 6, 7]),
-  openTime: z.string().regex(/^\d{2}:\d{2}$/),
-  closeTime: z.string().regex(/^\d{2}:\d{2}$/),
-  validFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().nullable(),
-  validUntil: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().nullable(),
+  openTime: hhmmTimeSchema,
+  closeTime: hhmmTimeSchema,
+  validFrom: isoDateOnlySchema.optional().nullable(),
+  validUntil: isoDateOnlySchema.optional().nullable(),
   label: z.string().max(60).optional().nullable(),
 });
 
 const allyPatchSchema = z.object({
-  name: z.string().min(1).optional(),
-  contactPhone: z.string().optional().nullable(),
-  openTime: z.string().optional().nullable(),
-  closeTime: z.string().optional().nullable(),
+  name: z.string().min(1).max(120).optional(),
+  contactPhone: z.string().max(40).optional().nullable(),
+  openTime: hhmmTimeSchema.optional().nullable(),
+  closeTime: hhmmTimeSchema.optional().nullable(),
   operatingDays: z.array(z.number().int().min(1).max(7)).optional().nullable(),
   operatingSchedules: z.array(operatingScheduleSlotSchema).optional(),
   isTemporarilyClosed: z.boolean().optional(),
 });
 
+const promoConfigSchema = z
+  .object({
+    buyQty: z.number().int().min(2).max(100).optional(),
+    payQty: z.number().int().min(0).max(99).optional(),
+    percent: z.number().finite().min(0).max(100).optional(),
+    fixedAmount: boundedMoneyNonNegSchema.optional(),
+    fixedUnitPrice: boundedMoneyNonNegSchema.optional(),
+    minQuantity: z.number().int().min(1).max(1000).optional(),
+    presentationGroups: z.array(presentationGroupEnum).optional(),
+  })
+  .refine(
+    (cfg) => cfg.buyQty === undefined || cfg.payQty === undefined || cfg.payQty < cfg.buyQty,
+    "payQty debe ser menor que buyQty.",
+  );
+
 const promoCreateSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().min(1).max(120),
   ruleType: z.enum(["bxgy", "percentage_discount", "fixed_discount", "fixed_price"]),
   scopeType: z.enum(["category", "product", "presentation", "order"]),
   applicationMode: z.enum(["automatic", "manual_at_checkout"]).default("automatic"),
   targetId: z.string().uuid().optional().nullable(),
   daysOfWeek: z.array(z.number().int().min(1).max(7)).optional().nullable(),
-  startTime: z.string().optional().nullable(),
-  endTime: z.string().optional().nullable(),
-  validFrom: z.string().optional().nullable(),
-  validUntil: z.string().optional().nullable(),
-  config: z.record(z.unknown()).default({}),
-  priority: z.number().int().default(50),
+  startTime: hhmmTimeSchema.optional().nullable().or(z.literal("")),
+  endTime: hhmmTimeSchema.optional().nullable().or(z.literal("")),
+  validFrom: isoDateOnlySchema.optional().nullable().or(z.literal("")),
+  validUntil: isoDateOnlySchema.optional().nullable().or(z.literal("")),
+  config: promoConfigSchema.default({}),
+  priority: z.number().int().min(0).max(10_000).default(50),
   isActive: z.boolean().default(true),
 });
 
 const customerSchema = z.object({
-  fullName: z.string().min(1),
-  nickname: z.string().optional().nullable(),
-  phone: z.string().optional().nullable(),
+  fullName: z.string().trim().min(1).max(120),
+  nickname: z.string().max(80).optional().nullable(),
+  phone: z.string().max(40).optional().nullable(),
   creditStatus: z.enum(["standard", "whitelist_credit", "blacklist_blocked"]).default("standard"),
-  creditLimit: z.number().min(0).optional().nullable(),
-  statusReason: z.string().optional().nullable(),
+  creditLimit: boundedMoneyNonNegSchema.optional().nullable(),
+  statusReason: z.string().max(240).optional().nullable(),
 });
 
 const categoryCreateSchema = z.object({
@@ -151,9 +191,9 @@ const categoryCreateSchema = z.object({
 
 const allyCreateSchema = z.object({
   name: z.string().min(1).max(120),
-  contactPhone: z.string().optional().nullable(),
-  openTime: z.string().default("12:00"),
-  closeTime: z.string().default("23:00"),
+  contactPhone: z.string().max(40).optional().nullable(),
+  openTime: hhmmTimeSchema.default("12:00"),
+  closeTime: hhmmTimeSchema.default("23:00"),
   operatingDays: z.array(z.number().int().min(1).max(7)).default([1, 2, 3, 4, 5, 6, 7]),
   operatingSchedules: z.array(operatingScheduleSlotSchema).optional(),
 });
@@ -161,7 +201,7 @@ const allyCreateSchema = z.object({
 const comboFixedRecipeInputSchema = z.object({
   inventoryItemId: z.string().uuid(),
   displayUnit: z.enum(["ml", "oz", "L", "g", "kg", "unit"]),
-  displayQuantity: z.number().positive(),
+  displayQuantity: boundedQtyPositiveSchema,
 });
 
 const comboTemplateSchema = z.object({
@@ -169,26 +209,13 @@ const comboTemplateSchema = z.object({
   shortLabel: z.string().trim().max(32).optional().nullable(),
   scopeType: z.enum(["category", "product"]),
   targetId: z.string().uuid(),
-  presentationGroup: z.enum([
-    "vaso",
-    "pinta",
-    "jarra",
-    "jirafa",
-    "shot",
-    "trago",
-    "coctel",
-    "botella",
-    "lata",
-    "combo",
-    "comida",
-    "otro",
-  ]),
+  presentationGroup: presentationGroupEnum,
   baseQuantity: z.number().int().min(1).max(20).default(1),
   companionType: z.enum(["ally", "house", "both"]).default("ally"),
   pricingMode: z.enum(["fixed_price", "add_on_price"]).default("fixed_price"),
-  priceValue: z.number().min(0),
+  priceValue: boundedMoneyNonNegSchema,
   allyId: z.string().uuid().optional().nullable(),
-  allyPayoutAmount: z.number().min(0).default(0),
+  allyPayoutAmount: boundedMoneyNonNegSchema.default(0),
   fixedRecipes: z.array(comboFixedRecipeInputSchema).default([]),
   isActive: z.boolean().default(true),
 });
@@ -198,10 +225,10 @@ const comboCreateSchema = z.object({
   presentationLabel: z.string().min(1).max(100).optional(),
   categoryId: z.string().uuid().optional(),
   newCategoryName: z.string().min(1).max(60).optional(),
-  imageUrl: z.string().max(500).optional().nullable(),
-  salePrice: z.number().min(0),
+  imageUrl: safeImageUrlSchema.optional().nullable(),
+  salePrice: boundedMoneyNonNegSchema,
   allyId: z.string().uuid().optional().nullable(),
-  allyPayoutAmount: z.number().min(0).default(0),
+  allyPayoutAmount: boundedMoneyNonNegSchema.default(0),
   recipes: z.array(recipeInputSchema).default([]),
 });
 
@@ -216,10 +243,33 @@ function broadcastCatalogChange(branchId: string, action: string) {
 }
 
 export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir: string) {
-  // Upload product image (authenticated users only; cached offline by PWA Service Worker)
+  // Upload product/brand image (only admins or users with catalog/inventory/settings edit permission + magic byte check)
   app.post("/api/v1/uploads/image", async (request, reply) => {
     const auth = await requireAuth(request, reply);
     if (!auth) return;
+
+    let canUpload = auth.isSuperAdmin || auth.memberships.some((m) => m.role === "admin");
+    if (!canUpload && auth.memberships.length > 0) {
+      const branchIds = auth.memberships.map((m) => m.branchId);
+      const permRows = await db.query<{ id: string; role_permissions: Partial<BranchRolePermissions> | null }>(
+        `SELECT id, role_permissions FROM branches WHERE id = ANY($1::uuid[])`,
+        [branchIds],
+      );
+      for (const m of auth.memberships) {
+        const row = permRows.rows.find((r) => r.id === m.branchId);
+        const perms = resolveBranchRolePermissions(row?.role_permissions ?? null)[m.role];
+        if (perms.inventory === "edit" || perms.settings === "edit" || perms.users === "edit") {
+          canUpload = true;
+          break;
+        }
+      }
+    }
+    if (!canUpload) {
+      return reply.status(403).send({
+        error: "INSUFFICIENT_UPLOAD_PERMISSION",
+        message: "No tienes permisos de edición de catálogo o perfil para subir imágenes.",
+      });
+    }
 
     const file = await request.file();
     if (!file) {
@@ -230,9 +280,16 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       return reply.status(400).send({ error: "UNSUPPORTED_IMAGE_TYPE" });
     }
 
+    const buffer = await file.toBuffer();
+    if (!matchesImageMagicBytes(buffer, file.mimetype)) {
+      return reply.status(400).send({
+        error: "INVALID_IMAGE_CONTENT",
+        message: "El archivo no corresponde a una imagen válida (PNG, JPG, WebP o GIF).",
+      });
+    }
+
     const ext = file.mimetype.split("/")[1]?.replace("jpeg", "jpg") ?? "png";
     const filename = `${generateUuidV7()}.${ext}`;
-    const buffer = await file.toBuffer();
 
     if (isCloudinaryConfigured()) {
       try {
@@ -255,11 +312,12 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
   // Add dining table to branch (Admin only)
   app.post("/api/v1/branches/:branchId/tables", async (request, reply) => {
     const { branchId } = request.params as { branchId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal")) return;
     const auth = await requireBranchModulePermission(request, reply, branchId, "users", "edit");
     if (!auth) return;
 
     const parsed = z
-      .object({ label: z.string().min(1).max(40), zone: z.string().min(1).max(40).default("Salón") })
+      .object({ label: z.string().trim().min(1).max(40), zone: z.string().trim().min(1).max(40).default("Salón") })
       .safeParse(request.body);
     if (!parsed.success) return reply.status(400).send({ error: "INVALID_TABLE" });
 
@@ -268,16 +326,28 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       `SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_sort FROM dining_tables WHERE branch_id = $1`,
       [branchId],
     );
-    await db.query(
-      `INSERT INTO dining_tables (id, branch_id, label, zone, sort_order) VALUES ($1, $2, $3, $4, $5)`,
-      [id, branchId, parsed.data.label.trim(), parsed.data.zone.trim(), maxSort.rows[0]?.next_sort ?? 1],
-    );
+    try {
+      await db.query(
+        `INSERT INTO dining_tables (id, branch_id, label, zone, sort_order) VALUES ($1, $2, $3, $4, $5)`,
+        [id, branchId, parsed.data.label.trim(), parsed.data.zone.trim(), maxSort.rows[0]?.next_sort ?? 1],
+      );
+    } catch (err: unknown) {
+      const pgCode = typeof err === "object" && err && "code" in err ? String((err as { code?: unknown }).code) : "";
+      if (pgCode === "23505") {
+        return reply.status(409).send({
+          error: "TABLE_LABEL_EXISTS",
+          message: "Ya existe una mesa con ese nombre en esta sucursal.",
+        });
+      }
+      throw err;
+    }
     broadcastCatalogChange(branchId, "TABLE_CREATED");
     return reply.status(201).send({ id });
   });
 
   app.patch("/api/v1/branches/:branchId/tables/:tableId", async (request, reply) => {
     const { branchId, tableId } = request.params as { branchId: string; tableId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, tableId, "Mesa")) return;
     const auth = await requireBranchAnyModulePermission(request, reply, branchId, [
       { moduleId: "pos", requiredLevel: "edit" },
       { moduleId: "users", requiredLevel: "edit" },
@@ -324,6 +394,7 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
 
   app.delete("/api/v1/branches/:branchId/tables/:tableId", async (request, reply) => {
     const { branchId, tableId } = request.params as { branchId: string; tableId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, tableId, "Mesa")) return;
     const auth = await requireBranchModulePermission(request, reply, branchId, "users", "edit");
     if (!auth) return;
 
@@ -404,16 +475,31 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       branchId: string;
       paymentMethodId: string;
     };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, paymentMethodId, "Medio de pago")) {
+      return;
+    }
     const auth = await requireBranchModulePermission(request, reply, branchId, "users", "edit");
     if (!auth) return;
 
     const parsed = z
       .object({
-        name: z.string().min(1).max(40).optional(),
+        name: z.string().trim().min(1).max(40).optional(),
         countsAsPhysicalCash: z.boolean().optional(),
       })
       .safeParse(request.body);
     if (!parsed.success) return reply.status(400).send({ error: "INVALID_PAYMENT_METHOD_PATCH" });
+
+    const existing = await db.query<{ is_internal_vault: boolean }>(
+      `SELECT is_internal_vault FROM payment_methods WHERE id = $1 AND branch_id = $2 AND is_active = true`,
+      [paymentMethodId, branchId],
+    );
+    if (!existing.rows[0]) return reply.status(404).send({ error: "PAYMENT_METHOD_NOT_FOUND" });
+    if (existing.rows[0].is_internal_vault && parsed.data.countsAsPhysicalCash === true) {
+      return reply.status(400).send({
+        error: "VAULT_CANNOT_BE_CASH_DRAWER",
+        message: "La cuenta interna de Bodega no puede marcarse como caja física de ventas.",
+      });
+    }
 
     const res = await db.query(
       `UPDATE payment_methods
@@ -439,11 +525,28 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       branchId: string;
       paymentMethodId: string;
     };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, paymentMethodId, "Medio de pago")) {
+      return;
+    }
     const auth = await requireBranchModulePermission(request, reply, branchId, "users", "edit");
     if (!auth) return;
 
+    const targetRes = await db.query<{ id: string; is_internal_vault: boolean }>(
+      `SELECT id, is_internal_vault FROM payment_methods WHERE id = $1 AND branch_id = $2 AND is_active = true`,
+      [paymentMethodId, branchId],
+    );
+    if (!targetRes.rows[0]) return reply.status(404).send({ error: "PAYMENT_METHOD_NOT_FOUND" });
+    if (targetRes.rows[0].is_internal_vault) {
+      return reply.status(400).send({
+        error: "CANNOT_DELETE_VAULT",
+        message: "La cuenta interna de Bodega es obligatoria y no se puede eliminar.",
+      });
+    }
+
     const activeCountRes = await db.query<{ cnt: string }>(
-      `SELECT COUNT(*)::text AS cnt FROM payment_methods WHERE branch_id = $1 AND is_active = true`,
+      `SELECT COUNT(*)::text AS cnt
+       FROM payment_methods
+       WHERE branch_id = $1 AND is_active = true AND is_internal_vault = false`,
       [branchId],
     );
     if (Number(activeCountRes.rows[0]?.cnt ?? "0") <= 1) {
@@ -453,20 +556,25 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       });
     }
 
-    const usedInPayments = await db.query(
-      `SELECT 1 FROM payments WHERE payment_method_id = $1 AND branch_id = $2 LIMIT 1`,
-      [paymentMethodId, branchId],
+    const usedCheck = await db.query<{ used: boolean }>(
+      `SELECT (
+         EXISTS (SELECT 1 FROM payments WHERE payment_method_id = $1) OR
+         EXISTS (SELECT 1 FROM cash_expenses WHERE payment_method_id = $1) OR
+         EXISTS (SELECT 1 FROM cash_extras WHERE payment_method_id = $1) OR
+         EXISTS (SELECT 1 FROM cash_transfers WHERE from_payment_method_id = $1 OR to_payment_method_id = $1) OR
+         EXISTS (SELECT 1 FROM supplier_payments WHERE payment_method_id = $1)
+       ) AS used`,
+      [paymentMethodId],
     );
-    const res =
-      usedInPayments.rows.length > 0
-        ? await db.query(
-            `UPDATE payment_methods SET is_active = false WHERE id = $1 AND branch_id = $2 RETURNING id`,
-            [paymentMethodId, branchId],
-          )
-        : await db.query(
-            `DELETE FROM payment_methods WHERE id = $1 AND branch_id = $2 RETURNING id`,
-            [paymentMethodId, branchId],
-          );
+    const res = usedCheck.rows[0]?.used
+      ? await db.query(
+          `UPDATE payment_methods SET is_active = false WHERE id = $1 AND branch_id = $2 RETURNING id`,
+          [paymentMethodId, branchId],
+        )
+      : await db.query(
+          `DELETE FROM payment_methods WHERE id = $1 AND branch_id = $2 RETURNING id`,
+          [paymentMethodId, branchId],
+        );
 
     if (res.rows.length === 0) return reply.status(404).send({ error: "PAYMENT_METHOD_NOT_FOUND" });
 
@@ -775,6 +883,7 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
   // Create Product (with optional image & ally)
   app.post("/api/v1/branches/:branchId/products", async (request, reply) => {
     const { branchId } = request.params as { branchId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal")) return;
     const auth = await requireBranchAnyModulePermission(request, reply, branchId, [
       { moduleId: "inventory", requiredLevel: "edit" },
       { moduleId: "settings", requiredLevel: "edit" },
@@ -787,6 +896,12 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
 
     const id = generateUuidV7();
     const d = parsed.data;
+    if (!(await assertBelongsToBranch(db, "categories", d.categoryId, branchId))) {
+      return reply.status(400).send({ error: "INVALID_CATEGORY", message: "La categoría no pertenece a esta sucursal." });
+    }
+    if (d.allyId && !(await assertBelongsToBranch(db, "allies", d.allyId, branchId))) {
+      return reply.status(400).send({ error: "INVALID_ALLY", message: "El aliado no pertenece a esta sucursal." });
+    }
     await db.query(
       `INSERT INTO menu_products
          (id, branch_id, category_id, name, short_label, image_url, edition_tag, product_kind, ally_id, available_from, available_until, is_available)
@@ -813,6 +928,7 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
 
   app.patch("/api/v1/branches/:branchId/products/:productId", async (request, reply) => {
     const { branchId, productId } = request.params as { branchId: string; productId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, productId, "Producto")) return;
     const auth = await requireBranchAnyModulePermission(request, reply, branchId, [
       { moduleId: "settings", requiredLevel: "edit" },
       { moduleId: "inventory", requiredLevel: "edit" },
@@ -824,8 +940,11 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
     }
 
     const d = parsed.data;
+    if (d.categoryId && !(await assertBelongsToBranch(db, "categories", d.categoryId, branchId))) {
+      return reply.status(400).send({ error: "INVALID_CATEGORY", message: "La categoría no pertenece a esta sucursal." });
+    }
     const hasEditionTag = Object.prototype.hasOwnProperty.call(d, "editionTag");
-    await db.query(
+    const res = await db.query(
       `UPDATE menu_products
        SET name = COALESCE($3, name),
            short_label = COALESCE($4, short_label),
@@ -833,8 +952,10 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
            product_kind = COALESCE($6, product_kind),
            is_available = COALESCE($7, is_available),
            edition_tag = CASE WHEN $8::boolean THEN $9 ELSE edition_tag END,
+           category_id = COALESCE($10::uuid, category_id),
            updated_at = now()
-       WHERE id = $1 AND branch_id = $2`,
+       WHERE id = $1 AND branch_id = $2 AND is_active = true
+       RETURNING id`,
       [
         productId,
         branchId,
@@ -845,16 +966,88 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
         d.isAvailable ?? null,
         hasEditionTag,
         hasEditionTag ? d.editionTag?.trim() || null : null,
+        d.categoryId ?? null,
       ],
     );
+    if (res.rows.length === 0) return reply.status(404).send({ error: "PRODUCT_NOT_FOUND" });
 
     broadcastCatalogChange(branchId, "PRODUCT_UPDATED");
     return { id: productId };
   });
 
+  // Admin password-protected product delete (soft-archive preserving historical sales)
+  app.post("/api/v1/branches/:branchId/products/:productId/delete", async (request, reply) => {
+    const { branchId, productId } = request.params as { branchId: string; productId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, productId, "Producto")) {
+      return;
+    }
+    const auth = await requireBranchRole(request, reply, branchId, ["admin"]);
+    if (!auth) return;
+
+    const parsed = z
+      .object({
+        adminPassword: z.string().min(1, "Ingresa tu contraseña de administrador."),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: "INVALID_DELETE_REQUEST",
+        message: "Ingresa tu contraseña de administrador.",
+      });
+    }
+
+    const userRes = await db.query<{ password_hash: string | null }>(
+      `SELECT password_hash FROM users WHERE id = $1`,
+      [auth.userId],
+    );
+    const passwordOk = await verifySecret(
+      parsed.data.adminPassword,
+      userRes.rows[0]?.password_hash,
+    );
+    if (!passwordOk) {
+      return reply.status(401).send({
+        error: "INVALID_ADMIN_PASSWORD",
+        message: "Contraseña de administrador incorrecta.",
+      });
+    }
+
+    const archived = await withTransaction(async (client) => {
+      const prodRes = await client.query<{ id: string; name: string }>(
+        `UPDATE menu_products
+         SET is_active = false, is_available = false, updated_at = now()
+         WHERE id = $1 AND branch_id = $2 AND is_active = true
+         RETURNING id, name`,
+        [productId, branchId],
+      );
+      if (!prodRes.rows[0]) return null;
+
+      await client.query(
+        `UPDATE product_presentations
+         SET is_active = false, is_available = false, updated_at = now()
+         WHERE menu_product_id = $1 AND branch_id = $2`,
+        [productId, branchId],
+      );
+      await client.query(
+        `UPDATE combo_templates
+         SET is_active = false
+         WHERE branch_id = $2 AND scope_type = 'product' AND target_id = $1`,
+        [productId, branchId],
+      );
+      return prodRes.rows[0];
+    });
+
+    if (!archived) {
+      return reply.status(404).send({ error: "PRODUCT_NOT_FOUND", message: "Producto no encontrado." });
+    }
+
+    broadcastCatalogChange(branchId, "PRODUCT_DELETED");
+    return { deleted: true, ...archived };
+  });
+
   // Create Presentation (with recipes & foam loss formula)
   app.post("/api/v1/branches/:branchId/presentations", async (request, reply) => {
     const { branchId } = request.params as { branchId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal")) return;
     const auth = await requireBranchAnyModulePermission(request, reply, branchId, [
       { moduleId: "inventory", requiredLevel: "edit" },
       { moduleId: "settings", requiredLevel: "edit" },
@@ -866,54 +1059,67 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
     }
 
     const d = parsed.data;
+    if (!(await assertBelongsToBranch(db, "menu_products", d.menuProductId, branchId))) {
+      return reply.status(400).send({ error: "INVALID_PRODUCT", message: "El producto no pertenece a esta sucursal." });
+    }
+    if (d.allyId && !(await assertBelongsToBranch(db, "allies", d.allyId, branchId))) {
+      return reply.status(400).send({ error: "INVALID_ALLY", message: "El aliado no pertenece a esta sucursal." });
+    }
     const id = generateUuidV7();
 
-    await withTransaction(async (client) => {
-      await client.query(
-        `INSERT INTO product_presentations
-           (id, branch_id, menu_product_id, name, short_label, presentation_group, image_url, sale_price, ally_id, ally_payout_amount, is_available)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-        [
-          id,
-          branchId,
-          d.menuProductId,
-          d.name,
-          d.shortLabel ?? d.name.slice(0, 14),
-          d.presentationGroup,
-          d.imageUrl ?? null,
-          d.salePrice,
-          d.allyId ?? null,
-          d.allyPayoutAmount,
-          d.isAvailable,
-        ],
-      );
-
-      for (const rec of d.recipes) {
-        const invRes = await client.query<{ base_unit: BaseUnit }>(
-          `SELECT base_unit FROM inventory_items WHERE id = $1 AND branch_id = $2`,
-          [rec.inventoryItemId, branchId],
-        );
-        const baseUnit = invRes.rows[0]?.base_unit;
-        if (!baseUnit) throw new Error(`Inventory item ${rec.inventoryItemId} not found`);
-
-        const qtyBase = convertToBaseUnit(rec.displayQuantity, rec.displayUnit as DisplayUnit, baseUnit);
+    try {
+      await withTransaction(async (client) => {
         await client.query(
-          `INSERT INTO presentation_recipes
-             (id, presentation_id, inventory_item_id, display_unit, display_quantity, quantity_base, pour_loss_percent, fixed_loss_base)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          `INSERT INTO product_presentations
+             (id, branch_id, menu_product_id, name, short_label, presentation_group, image_url, sale_price, ally_id, ally_payout_amount, is_available)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
           [
-            generateUuidV7(),
             id,
-            rec.inventoryItemId,
-            rec.displayUnit,
-            rec.displayQuantity,
-            qtyBase,
-            rec.pourLossPercent,
-            rec.fixedLossBase,
+            branchId,
+            d.menuProductId,
+            d.name,
+            d.shortLabel ?? d.name.slice(0, 14),
+            d.presentationGroup,
+            d.imageUrl ?? null,
+            d.salePrice,
+            d.allyId ?? null,
+            d.allyPayoutAmount,
+            d.isAvailable,
           ],
         );
+
+        for (const rec of d.recipes) {
+          const invRes = await client.query<{ base_unit: BaseUnit }>(
+            `SELECT base_unit FROM inventory_items WHERE id = $1 AND branch_id = $2`,
+            [rec.inventoryItemId, branchId],
+          );
+          const baseUnit = invRes.rows[0]?.base_unit;
+          if (!baseUnit) throw new Error("INVENTORY_ITEM_NOT_FOUND");
+
+          const qtyBase = convertToBaseUnit(rec.displayQuantity, rec.displayUnit as DisplayUnit, baseUnit);
+          await client.query(
+            `INSERT INTO presentation_recipes
+               (id, presentation_id, inventory_item_id, display_unit, display_quantity, quantity_base, pour_loss_percent, fixed_loss_base)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [
+              generateUuidV7(),
+              id,
+              rec.inventoryItemId,
+              rec.displayUnit,
+              rec.displayQuantity,
+              qtyBase,
+              rec.pourLossPercent,
+              rec.fixedLossBase,
+            ],
+          );
+        }
+      });
+    } catch (err) {
+      if (err instanceof Error && (err.message === "INVENTORY_ITEM_NOT_FOUND" || err.message.startsWith("Cannot convert"))) {
+        return reply.status(400).send({ error: "INVALID_RECIPE", message: err.message });
       }
-    });
+      throw err;
+    }
 
     broadcastCatalogChange(branchId, "PRESENTATION_CREATED");
     return reply.status(201).send({ id });
@@ -921,6 +1127,9 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
 
   app.patch("/api/v1/branches/:branchId/presentations/:presentationId", async (request, reply) => {
     const { branchId, presentationId } = request.params as { branchId: string; presentationId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, presentationId, "Presentación")) {
+      return;
+    }
     const auth = await requireBranchAnyModulePermission(request, reply, branchId, [
       { moduleId: "inventory", requiredLevel: "edit" },
       { moduleId: "settings", requiredLevel: "edit" },
@@ -932,57 +1141,102 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
     }
 
     const d = parsed.data;
-    await withTransaction(async (client) => {
-      await client.query(
-        `UPDATE product_presentations
-         SET name = COALESCE($3, name),
-             sale_price = COALESCE($4, sale_price),
-             ally_payout_amount = COALESCE($5, ally_payout_amount),
-             is_available = COALESCE($6, is_available),
-             updated_at = now()
-         WHERE id = $1 AND branch_id = $2`,
-        [
-          presentationId,
-          branchId,
-          d.name ?? null,
-          d.salePrice ?? null,
-          d.allyPayoutAmount ?? null,
-          d.isAvailable ?? null,
-        ],
-      );
+    try {
+      const updated = await withTransaction(async (client) => {
+        const res = await client.query<{ id: string }>(
+          `UPDATE product_presentations
+           SET name = COALESCE($3, name),
+               short_label = COALESCE($4, short_label),
+               presentation_group = COALESCE($5, presentation_group),
+               sale_price = COALESCE($6, sale_price),
+               ally_payout_amount = COALESCE($7, ally_payout_amount),
+               is_available = COALESCE($8, is_available),
+               updated_at = now()
+           WHERE id = $1 AND branch_id = $2 AND is_active = true
+           RETURNING id`,
+          [
+            presentationId,
+            branchId,
+            d.name ?? null,
+            d.shortLabel ?? (d.name ? d.name.slice(0, 14) : null),
+            d.presentationGroup ?? null,
+            d.salePrice ?? null,
+            d.allyPayoutAmount ?? null,
+            d.isAvailable ?? null,
+          ],
+        );
+        // CRITICAL multi-tenant guard: never mutate presentation_recipes if presentation does not belong to branchId!
+        if (res.rows.length === 0) return false;
 
-      if (d.recipes) {
-        await client.query(`DELETE FROM presentation_recipes WHERE presentation_id = $1`, [presentationId]);
-        for (const rec of d.recipes) {
-          const invRes = await client.query<{ base_unit: BaseUnit }>(
-            `SELECT base_unit FROM inventory_items WHERE id = $1 AND branch_id = $2`,
-            [rec.inventoryItemId, branchId],
-          );
-          const baseUnit = invRes.rows[0]?.base_unit;
-          if (!baseUnit) throw new Error(`Inventory item ${rec.inventoryItemId} not found`);
+        if (d.recipes) {
+          await client.query(`DELETE FROM presentation_recipes WHERE presentation_id = $1`, [presentationId]);
+          for (const rec of d.recipes) {
+            const invRes = await client.query<{ base_unit: BaseUnit }>(
+              `SELECT base_unit FROM inventory_items WHERE id = $1 AND branch_id = $2`,
+              [rec.inventoryItemId, branchId],
+            );
+            const baseUnit = invRes.rows[0]?.base_unit;
+            if (!baseUnit) throw new Error("INVENTORY_ITEM_NOT_FOUND");
 
-          const qtyBase = convertToBaseUnit(rec.displayQuantity, rec.displayUnit as DisplayUnit, baseUnit);
-          await client.query(
-            `INSERT INTO presentation_recipes
-               (id, presentation_id, inventory_item_id, display_unit, display_quantity, quantity_base, pour_loss_percent, fixed_loss_base)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-            [
-              generateUuidV7(),
-              presentationId,
-              rec.inventoryItemId,
-              rec.displayUnit,
-              rec.displayQuantity,
-              qtyBase,
-              rec.pourLossPercent,
-              rec.fixedLossBase,
-            ],
-          );
+            const qtyBase = convertToBaseUnit(rec.displayQuantity, rec.displayUnit as DisplayUnit, baseUnit);
+            await client.query(
+              `INSERT INTO presentation_recipes
+                 (id, presentation_id, inventory_item_id, display_unit, display_quantity, quantity_base, pour_loss_percent, fixed_loss_base)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+              [
+                generateUuidV7(),
+                presentationId,
+                rec.inventoryItemId,
+                rec.displayUnit,
+                rec.displayQuantity,
+                qtyBase,
+                rec.pourLossPercent,
+                rec.fixedLossBase,
+              ],
+            );
+          }
         }
+        return true;
+      });
+      if (!updated) {
+        return reply.status(404).send({ error: "PRESENTATION_NOT_FOUND" });
       }
-    });
+    } catch (err) {
+      if (err instanceof Error && (err.message === "INVENTORY_ITEM_NOT_FOUND" || err.message.startsWith("Cannot convert"))) {
+        return reply.status(400).send({ error: "INVALID_RECIPE", message: err.message });
+      }
+      throw err;
+    }
 
     broadcastCatalogChange(branchId, "PRESENTATION_UPDATED");
     return { id: presentationId };
+  });
+
+  // Admin delete of a presentation (soft-archive if used in historical sales)
+  app.delete("/api/v1/branches/:branchId/presentations/:presentationId", async (request, reply) => {
+    const { branchId, presentationId } = request.params as {
+      branchId: string;
+      presentationId: string;
+    };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, presentationId, "Presentación")) {
+      return;
+    }
+    const auth = await requireBranchRole(request, reply, branchId, ["admin"]);
+    if (!auth) return;
+
+    const res = await db.query(
+      `UPDATE product_presentations
+       SET is_active = false, is_available = false, updated_at = now()
+       WHERE id = $1 AND branch_id = $2 AND is_active = true
+       RETURNING id`,
+      [presentationId, branchId],
+    );
+    if (res.rows.length === 0) {
+      return reply.status(404).send({ error: "PRESENTATION_NOT_FOUND" });
+    }
+
+    broadcastCatalogChange(branchId, "PRESENTATION_DELETED");
+    return { deleted: true, id: presentationId };
   });
 
   // Create Ally with operating hours
@@ -1132,7 +1386,17 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
     }
 
     const d = parsed.data;
+    const targetTable = d.scopeType === "category" ? "categories" : "menu_products";
+    if (!(await assertBelongsToBranch(db, targetTable, d.targetId, branchId))) {
+      return reply.status(400).send({
+        error: "INVALID_COMBO_TARGET",
+        message: "La categoría o producto objetivo no pertenece a esta sucursal.",
+      });
+    }
     const effectiveAllyId = d.companionType === "house" ? null : (d.allyId ?? null);
+    if (effectiveAllyId && !(await assertBelongsToBranch(db, "allies", effectiveAllyId, branchId))) {
+      return reply.status(400).send({ error: "INVALID_ALLY", message: "El aliado no pertenece a esta sucursal." });
+    }
     const effectiveAllyPayout = effectiveAllyId ? d.allyPayoutAmount : 0;
     let resolvedFixedRecipes: Awaited<ReturnType<typeof resolveComboFixedRecipes>> = [];
     if (d.companionType !== "ally" && d.fixedRecipes.length > 0) {
@@ -1190,6 +1454,17 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
     }
 
     const d = parsed.data;
+    if (d.targetId) {
+      const targetTable = (d.scopeType ?? "category") === "product" ? "menu_products" : "categories";
+      const okCat = await assertBelongsToBranch(db, "categories", d.targetId, branchId);
+      const okProd = await assertBelongsToBranch(db, "menu_products", d.targetId, branchId);
+      if (d.scopeType ? !(await assertBelongsToBranch(db, targetTable, d.targetId, branchId)) : !(okCat || okProd)) {
+        return reply.status(400).send({ error: "INVALID_COMBO_TARGET", message: "El objetivo no pertenece a esta sucursal." });
+      }
+    }
+    if (d.allyId && d.companionType !== "house" && !(await assertBelongsToBranch(db, "allies", d.allyId, branchId))) {
+      return reply.status(400).send({ error: "INVALID_ALLY", message: "El aliado no pertenece a esta sucursal." });
+    }
     let resolvedFixedRecipesJson: string | null = null;
     if (d.fixedRecipes !== undefined) {
       try {
@@ -1289,6 +1564,12 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
         message: "El combo debe incluir al menos un insumo del bar o un producto de aliado.",
       });
     }
+    if (d.categoryId && !(await assertBelongsToBranch(db, "categories", d.categoryId, branchId))) {
+      return reply.status(400).send({ error: "INVALID_CATEGORY", message: "La categoría no pertenece a esta sucursal." });
+    }
+    if (d.allyId && !(await assertBelongsToBranch(db, "allies", d.allyId, branchId))) {
+      return reply.status(400).send({ error: "INVALID_ALLY", message: "El aliado no pertenece a esta sucursal." });
+    }
 
     const productId = generateUuidV7();
     const presentationId = generateUuidV7();
@@ -1385,6 +1666,7 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
   // Update Ally schedule or toggle temporarily closed (immediately hides combos across all tablets!)
   app.patch("/api/v1/branches/:branchId/allies/:allyId", async (request, reply) => {
     const { branchId, allyId } = request.params as { branchId: string; allyId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, allyId, "Aliado")) return;
     const auth = await requireBranchModulePermission(request, reply, branchId, "settings", "edit");
     if (!auth) return;
     const parsed = allyPatchSchema.safeParse(request.body);
@@ -1393,7 +1675,7 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
     }
 
     const d = parsed.data;
-    await db.query(
+    const res = await db.query(
       `UPDATE allies
        SET name = COALESCE($3, name),
            contact_phone = COALESCE($4, contact_phone),
@@ -1402,7 +1684,8 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
            operating_days = COALESCE($7::smallint[], operating_days),
            operating_schedules = CASE WHEN $8::boolean THEN $9::jsonb ELSE operating_schedules END,
            is_temporarily_closed = COALESCE($10, is_temporarily_closed)
-       WHERE id = $1 AND branch_id = $2`,
+       WHERE id = $1 AND branch_id = $2
+       RETURNING id`,
       [
         allyId,
         branchId,
@@ -1416,6 +1699,7 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
         d.isTemporarilyClosed ?? null,
       ],
     );
+    if (res.rows.length === 0) return reply.status(404).send({ error: "ALLY_NOT_FOUND" });
 
     broadcastCatalogChange(branchId, "ALLY_UPDATED");
     return { id: allyId };
@@ -1424,6 +1708,7 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
   // Create & toggle Promotions
   app.post("/api/v1/branches/:branchId/promotions", async (request, reply) => {
     const { branchId } = request.params as { branchId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal")) return;
     const auth = await requireBranchModulePermission(request, reply, branchId, "settings", "edit");
     if (!auth) return;
     const parsed = promoCreateSchema.safeParse(request.body);
@@ -1433,6 +1718,20 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
 
     const id = generateUuidV7();
     const d = parsed.data;
+    if (d.scopeType !== "order" && d.targetId) {
+      const targetTable =
+        d.scopeType === "category"
+          ? "categories"
+          : d.scopeType === "product"
+            ? "menu_products"
+            : "product_presentations";
+      if (!(await assertBelongsToBranch(db, targetTable, d.targetId, branchId))) {
+        return reply.status(400).send({
+          error: "INVALID_PROMOTION_TARGET",
+          message: "El objetivo de la promoción no pertenece a esta sucursal.",
+        });
+      }
+    }
     await db.query(
       `INSERT INTO promotion_rules
          (id, branch_id, name, rule_type, scope_type, application_mode, target_id, days_of_week, start_time, end_time, valid_from, valid_until, config, priority, is_active)
@@ -1561,21 +1860,45 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
 
   app.patch("/api/v1/branches/:branchId/customers/:customerId", async (request, reply) => {
     const { branchId, customerId } = request.params as { branchId: string; customerId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, customerId, "Cliente")) return;
     const auth = await requireBranchModulePermission(request, reply, branchId, "settings", "edit");
     if (!auth) return;
     const parsed = customerSchema.partial().safeParse(request.body);
-    if (!parsed.success) return reply.status(400).send({ error: "INVALID_CUSTOMER_PATCH" });
+    if (!parsed.success) return reply.status(400).send({ error: "INVALID_CUSTOMER_PATCH", issues: parsed.error.issues });
 
     const d = parsed.data;
-    await db.query(
+    const hasCreditLimit = Object.prototype.hasOwnProperty.call(d, "creditLimit");
+    const hasNickname = Object.prototype.hasOwnProperty.call(d, "nickname");
+    const hasPhone = Object.prototype.hasOwnProperty.call(d, "phone");
+    const hasStatusReason = Object.prototype.hasOwnProperty.call(d, "statusReason");
+
+    const res = await db.query(
       `UPDATE customers
-       SET credit_status = COALESCE($3, credit_status),
-           credit_limit = COALESCE($4, credit_limit),
-           status_reason = COALESCE($5, status_reason),
+       SET full_name = COALESCE($3, full_name),
+           nickname = CASE WHEN $4::boolean THEN $5 ELSE nickname END,
+           phone = CASE WHEN $6::boolean THEN $7 ELSE phone END,
+           credit_status = COALESCE($8, credit_status),
+           credit_limit = CASE WHEN $9::boolean THEN $10 ELSE credit_limit END,
+           status_reason = CASE WHEN $11::boolean THEN $12 ELSE status_reason END,
            updated_at = now()
-       WHERE id = $1 AND branch_id = $2`,
-      [customerId, branchId, d.creditStatus ?? null, d.creditLimit ?? null, d.statusReason ?? null],
+       WHERE id = $1 AND branch_id = $2
+       RETURNING id`,
+      [
+        customerId,
+        branchId,
+        d.fullName?.trim() ?? null,
+        hasNickname,
+        hasNickname ? (d.nickname?.trim() || null) : null,
+        hasPhone,
+        hasPhone ? (d.phone?.trim() || null) : null,
+        d.creditStatus ?? null,
+        hasCreditLimit,
+        hasCreditLimit ? (d.creditLimit ?? null) : null,
+        hasStatusReason,
+        hasStatusReason ? (d.statusReason?.trim() || null) : null,
+      ],
     );
+    if (res.rows.length === 0) return reply.status(404).send({ error: "CUSTOMER_NOT_FOUND" });
     broadcastCatalogChange(branchId, "CUSTOMER_UPDATED");
     return { id: customerId };
   });

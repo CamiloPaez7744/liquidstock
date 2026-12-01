@@ -9,16 +9,35 @@ import {
 } from "../../../infrastructure/auth/auth-guard.js";
 import { hashSecret, verifySecret } from "../../../infrastructure/auth/crypto.js";
 import { signAuthToken } from "../../../infrastructure/auth/jwt.js";
-import { db, withTransaction } from "../../../infrastructure/db/pool.js";
+import { db, type DbClient, withTransaction } from "../../../infrastructure/db/pool.js";
 import { branchHub } from "../../../infrastructure/realtime/branch-hub.js";
+import {
+  boundedMoneyNonNegSchema,
+  requireValidUuid,
+  safeImageUrlSchema,
+} from "../validation.js";
 
-// Lightweight in-memory brute-force protection for login endpoints (10 failures / 5 min per key)
+// Lightweight bounded in-memory brute-force protection for login endpoints (10 failures / 5 min per key)
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 const MAX_ATTEMPTS = 10;
 const WINDOW_MS = 5 * 60 * 1000;
+const MAX_RATE_ENTRIES = 5_000;
+
+function pruneLoginAttempts(now: number): void {
+  if (loginAttempts.size <= MAX_RATE_ENTRIES) return;
+  for (const [k, v] of loginAttempts) {
+    if (v.resetAt <= now) loginAttempts.delete(k);
+  }
+  while (loginAttempts.size > MAX_RATE_ENTRIES) {
+    const oldestKey = loginAttempts.keys().next().value;
+    if (oldestKey === undefined) break;
+    loginAttempts.delete(oldestKey);
+  }
+}
 
 function checkRateLimit(key: string): boolean {
   const now = Date.now();
+  pruneLoginAttempts(now);
   const entry = loginAttempts.get(key);
   if (!entry || entry.resetAt <= now) {
     loginAttempts.set(key, { count: 0, resetAt: now + WINDOW_MS });
@@ -29,6 +48,7 @@ function checkRateLimit(key: string): boolean {
 
 function recordFailedAttempt(key: string): void {
   const now = Date.now();
+  pruneLoginAttempts(now);
   const entry = loginAttempts.get(key);
   if (!entry || entry.resetAt <= now) {
     loginAttempts.set(key, { count: 1, resetAt: now + WINDOW_MS });
@@ -39,6 +59,56 @@ function recordFailedAttempt(key: string): void {
 
 function clearAttempts(key: string): void {
   loginAttempts.delete(key);
+}
+
+function getPgErrorCode(err: unknown): string {
+  return typeof err === "object" && err && "code" in err ? String((err as { code?: unknown }).code) : "";
+}
+
+function getPgConstraint(err: unknown): string {
+  return typeof err === "object" && err && "constraint" in err
+    ? String((err as { constraint?: unknown }).constraint)
+    : "";
+}
+
+/**
+ * Ensures every newly created branch gets a globally unique code (case-insensitive)
+ * so tablet PIN login can never collide across two different bars.
+ */
+async function allocateUniqueBranchCode(
+  client: DbClient,
+  requestedRaw: string,
+  seedId: string,
+  allowAutoSuffix: boolean,
+): Promise<string> {
+  const base = requestedRaw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 24);
+  if (!base || base.length < 2) {
+    if (!allowAutoSuffix) throw new Error("INVALID_BRANCH_CODE");
+    return `SEDE_${seedId.slice(-4).toUpperCase()}`;
+  }
+
+  const existing = await client.query<{ id: string }>(
+    `SELECT id FROM branches WHERE upper(code) = $1 LIMIT 1`,
+    [base],
+  );
+  if (existing.rows.length === 0) {
+    return base;
+  }
+
+  if (!allowAutoSuffix) {
+    throw new Error("BRANCH_CODE_EXISTS");
+  }
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const suffix = (attempt === 0 ? seedId : generateUuidV7()).slice(-4).toUpperCase();
+    const candidate = `${base.slice(0, 19)}_${suffix}`;
+    const check = await client.query<{ id: string }>(
+      `SELECT id FROM branches WHERE upper(code) = $1 LIMIT 1`,
+      [candidate],
+    );
+    if (check.rows.length === 0) return candidate;
+  }
+  return `SEDE_${generateUuidV7().slice(-6).toUpperCase()}`;
 }
 
 const socialLinksSchema = z
@@ -74,7 +144,7 @@ const registerBarSchema = z.object({
   branchName: z.string().min(2).max(100).default("Sede Principal"),
   branchCode: z.string().min(2).max(24).default("SEDE1"),
   tableCount: z.number().int().min(0).max(60).default(6),
-  openingFloat: z.number().min(0).default(0),
+  openingFloat: boundedMoneyNonNegSchema.default(0),
 });
 
 const addOrgByAdminSchema = z.object({
@@ -97,7 +167,7 @@ const updateOrgProfileSchema = z.object({
   businessType: z.enum(["bar", "restaurant", "brewery", "pub", "cafe", "other"]).optional(),
   legalName: z.string().max(180).optional().nullable(),
   taxId: z.string().max(40).optional().nullable(),
-  logoUrl: z.string().max(500).optional().nullable(),
+  logoUrl: safeImageUrlSchema.optional().nullable(),
   contactPhone: z.string().max(40).optional().nullable(),
   city: z.string().max(80).optional().nullable(),
   address: z.string().max(180).optional().nullable(),
@@ -155,7 +225,7 @@ const createBranchSchema = z.object({
   name: z.string().min(2).max(100),
   code: z.string().min(2).max(24),
   tableCount: z.number().int().min(0).max(60).default(6),
-  openingFloat: z.number().min(0).default(0),
+  openingFloat: boundedMoneyNonNegSchema.default(0),
 });
 
 function buildRolePermissions(role: UserRole) {
@@ -210,11 +280,28 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
     const superAdminId = generateUuidV7();
     const passwordHash = await hashSecret(d.password);
 
-    await db.query(
-      `INSERT INTO users (id, organization_id, full_name, email, password_hash, is_super_admin, is_active)
-       VALUES ($1, NULL, $2, $3, $4, true, true)`,
-      [superAdminId, d.fullName.trim(), emailNormalized, passwordHash],
-    );
+    try {
+      await db.query(
+        `INSERT INTO users (id, organization_id, full_name, email, password_hash, is_super_admin, is_active)
+         VALUES ($1, NULL, $2, $3, $4, true, true)`,
+        [superAdminId, d.fullName.trim(), emailNormalized, passwordHash],
+      );
+    } catch (err) {
+      if (getPgErrorCode(err) === "23505") {
+        const constraint = getPgConstraint(err);
+        if (constraint.includes("super_admin")) {
+          return reply.status(403).send({
+            error: "SUPERADMIN_ALREADY_EXISTS",
+            message: "El SuperAdmin de la plataforma ya fue configurado.",
+          });
+        }
+        return reply.status(409).send({
+          error: "EMAIL_ALREADY_EXISTS",
+          message: "Ese correo ya está registrado.",
+        });
+      }
+      throw err;
+    }
 
     const token = signAuthToken({
       sub: superAdminId,
@@ -259,84 +346,95 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
     const orgId = generateUuidV7();
     const adminId = generateUuidV7();
     const branchId = generateUuidV7();
-    const cleanCode =
-      d.branchCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "") || "SEDE1";
+    let finalBranchCode = "";
 
-    await withTransaction(async (client) => {
-      await client.query(
-        `INSERT INTO organizations (
-           id, name, currency, business_type, legal_name, tax_id,
-           contact_phone, city, address, social_links, approval_status
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, 'pending_approval')`,
-        [
+    try {
+      await withTransaction(async (client) => {
+        finalBranchCode = await allocateUniqueBranchCode(client, d.branchCode, branchId, true);
+        await client.query(
+          `INSERT INTO organizations (
+             id, name, currency, business_type, legal_name, tax_id,
+             contact_phone, city, address, social_links, approval_status
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, 'pending_approval')`,
+          [
+            orgId,
+            d.barName.trim(),
+            d.currency,
+            d.businessType,
+            d.legalName.trim(),
+            d.taxId?.trim() || null,
+            d.contactPhone?.trim() || null,
+            d.city?.trim() || null,
+            d.address?.trim() || null,
+            JSON.stringify(d.socialLinks ?? {}),
+          ],
+        );
+
+        await client.query(
+          `INSERT INTO users (id, organization_id, full_name, email, password_hash, quick_pin_hash, is_super_admin, is_active)
+           VALUES ($1, $2, $3, $4, $5, $6, false, true)`,
+          [adminId, orgId, d.adminFullName.trim(), emailNormalized, passwordHash, pinHash],
+        );
+
+        await client.query(`UPDATE organizations SET owner_user_id = $2 WHERE id = $1`, [
           orgId,
-          d.barName.trim(),
-          d.currency,
-          d.businessType,
-          d.legalName.trim(),
-          d.taxId?.trim() || null,
-          d.contactPhone?.trim() || null,
-          d.city?.trim() || null,
-          d.address?.trim() || null,
-          JSON.stringify(d.socialLinks ?? {}),
-        ],
-      );
+          adminId,
+        ]);
 
-      await client.query(
-        `INSERT INTO users (id, organization_id, full_name, email, password_hash, quick_pin_hash, is_super_admin, is_active)
-         VALUES ($1, $2, $3, $4, $5, $6, false, true)`,
-        [adminId, orgId, d.adminFullName.trim(), emailNormalized, passwordHash, pinHash],
-      );
-
-      await client.query(`UPDATE organizations SET owner_user_id = $2 WHERE id = $1`, [
-        orgId,
-        adminId,
-      ]);
-
-      await client.query(
-        `INSERT INTO branches (id, organization_id, name, code, timezone)
-         VALUES ($1, $2, $3, $4, 'America/Bogota')`,
-        [branchId, orgId, d.branchName.trim(), cleanCode],
-      );
-
-      await client.query(
-        `INSERT INTO branch_memberships (id, branch_id, user_id, role, permissions)
-         VALUES ($1, $2, $3, 'admin', $4::jsonb)`,
-        [generateUuidV7(), branchId, adminId, JSON.stringify(buildRolePermissions("admin"))],
-      );
-
-      for (let i = 1; i <= d.tableCount; i += 1) {
         await client.query(
-          `INSERT INTO dining_tables (id, branch_id, label, zone, sort_order)
-           VALUES ($1, $2, $3, 'Salón', $4)`,
-          [generateUuidV7(), branchId, `Mesa ${i}`, i],
+          `INSERT INTO branches (id, organization_id, name, code, timezone)
+           VALUES ($1, $2, $3, $4, 'America/Bogota')`,
+          [branchId, orgId, d.branchName.trim(), finalBranchCode],
         );
-      }
 
-      const defaultPms = [
-        ["Efectivo", "CASH", true, 1],
-        ["Nequi", "NEQUI", false, 2],
-        ["Datáfono", "CARD", false, 3],
-      ] as const;
-      for (const [name, code, isCash, sort] of defaultPms) {
         await client.query(
-          `INSERT INTO payment_methods (id, branch_id, name, code, counts_as_physical_cash, sort_order)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [generateUuidV7(), branchId, name, code, isCash, sort],
+          `INSERT INTO branch_memberships (id, branch_id, user_id, role, permissions)
+           VALUES ($1, $2, $3, 'admin', $4::jsonb)`,
+          [generateUuidV7(), branchId, adminId, JSON.stringify(buildRolePermissions("admin"))],
         );
-      }
 
-      await client.query(
-        `INSERT INTO cash_shifts (id, branch_id, opened_by, status, opening_float)
-         VALUES ($1, $2, $3, 'open', $4)`,
-        [generateUuidV7(), branchId, adminId, d.openingFloat],
-      );
-    });
+        for (let i = 1; i <= d.tableCount; i += 1) {
+          await client.query(
+            `INSERT INTO dining_tables (id, branch_id, label, zone, sort_order)
+             VALUES ($1, $2, $3, 'Salón', $4)`,
+            [generateUuidV7(), branchId, `Mesa ${i}`, i],
+          );
+        }
+
+        const defaultPms = [
+          ["Efectivo", "CASH", true, 1],
+          ["Nequi", "NEQUI", false, 2],
+          ["Datáfono", "CARD", false, 3],
+        ] as const;
+        for (const [name, code, isCash, sort] of defaultPms) {
+          await client.query(
+            `INSERT INTO payment_methods (id, branch_id, name, code, counts_as_physical_cash, sort_order)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [generateUuidV7(), branchId, name, code, isCash, sort],
+          );
+        }
+
+        await client.query(
+          `INSERT INTO cash_shifts (id, branch_id, opened_by, status, opening_float)
+           VALUES ($1, $2, $3, 'open', $4)`,
+          [generateUuidV7(), branchId, adminId, d.openingFloat],
+        );
+      });
+    } catch (err) {
+      if (getPgErrorCode(err) === "23505") {
+        return reply.status(409).send({
+          error: "EMAIL_ALREADY_EXISTS",
+          message: "Ya existe una cuenta registrada con ese correo electrónico.",
+        });
+      }
+      throw err;
+    }
 
     return reply.status(201).send({
       status: "pending_approval",
       organizationId: orgId,
+      branchCode: finalBranchCode,
       message:
         "Solicitud enviada. Podrás iniciar sesión tan pronto tu bar/restaurante sea aprobado.",
     });
@@ -479,6 +577,32 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
       });
     }
 
+    // Resolve branch strictly to a SINGLE approved branch — never authenticate across multiple tenants!
+    const matchingBranches = await db.query<{ id: string }>(
+      `SELECT b.id
+       FROM branches b
+       JOIN organizations o ON o.id = b.organization_id
+       WHERE upper(b.code) = $1
+         AND b.is_active = true
+         AND o.approval_status = 'approved'`,
+      [branchCode],
+    );
+    if (matchingBranches.rows.length > 1) {
+      return reply.status(409).send({
+        error: "AMBIGUOUS_BRANCH_CODE",
+        message:
+          "Este código de sucursal no es único entre bares. Inicia sesión con correo y contraseña.",
+      });
+    }
+    const targetBranchId = matchingBranches.rows[0]?.id;
+    if (!targetBranchId) {
+      recordFailedAttempt(rateKey);
+      return reply.status(401).send({
+        error: "INVALID_PIN",
+        message: "Código de sucursal o PIN incorrecto (o el bar aún no está aprobado).",
+      });
+    }
+
     const candidates = await db.query<{
       id: string;
       organization_id: string;
@@ -487,19 +611,15 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
       quick_pin_hash: string | null;
       branch_id: string;
     }>(
-      `SELECT u.id, u.organization_id, u.full_name, u.email, u.quick_pin_hash, b.id AS branch_id
+      `SELECT u.id, u.organization_id, u.full_name, u.email, u.quick_pin_hash, bm.branch_id
        FROM users u
        JOIN branch_memberships bm ON bm.user_id = u.id
-       JOIN branches b ON b.id = bm.branch_id
-       JOIN organizations o ON o.id = b.organization_id
-       WHERE upper(b.code) = $1
+       WHERE bm.branch_id = $1
          AND u.is_active = true
          AND u.is_super_admin = false
          AND bm.is_active = true
-         AND b.is_active = true
-         AND o.approval_status = 'approved'
          AND u.quick_pin_hash IS NOT NULL`,
-      [branchCode],
+      [targetBranchId],
     );
 
     let matched: (typeof candidates.rows)[number] | null = null;
@@ -687,6 +807,7 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
     if (!auth) return;
 
     const { branchId } = request.params as { branchId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal")) return;
     const brRes = await db.query<{
       id: string;
       name: string;
@@ -799,12 +920,13 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
     if (!auth) return;
 
     const { branchId } = request.params as { branchId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal")) return;
     const parsed = z
       .object({
         confirmBranchCode: z.string().trim().min(1),
         superAdminPassword: z.string().min(1),
         stockMode: z.enum(["keep_current_stock", "restore_test_sales"]).default("keep_current_stock"),
-        openingFloat: z.number().min(0).default(0),
+        openingFloat: boundedMoneyNonNegSchema.default(0),
       })
       .safeParse(request.body);
     if (!parsed.success) {
@@ -994,6 +1116,7 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
     if (!auth) return;
 
     const { orgId } = request.params as { orgId: string };
+    if (!requireValidUuid(reply, orgId, "Organización")) return;
     const parsed = barApprovalStatusSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: "INVALID_STATUS", issues: parsed.error.issues });
@@ -1028,6 +1151,7 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
   // ============================================================================
   app.patch("/api/v1/organizations/:orgId/profile", async (request, reply) => {
     const { orgId } = request.params as { orgId: string };
+    if (!requireValidUuid(reply, orgId, "Organización")) return;
     const auth = await requireOrgAdmin(request, reply, orgId);
     if (!auth) return;
 
@@ -1092,10 +1216,10 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
     const d = parsed.data;
     const orgId = generateUuidV7();
     const branchId = generateUuidV7();
-    const cleanCode =
-      d.branchCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "") || "SEDE1";
+    let finalBranchCode = "";
 
     await withTransaction(async (client) => {
+      finalBranchCode = await allocateUniqueBranchCode(client, d.branchCode, branchId, true);
       await client.query(
         `INSERT INTO organizations (
            id, name, currency, business_type, legal_name, tax_id,
@@ -1120,7 +1244,7 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
       await client.query(
         `INSERT INTO branches (id, organization_id, name, code, timezone)
          VALUES ($1, $2, $3, $4, 'America/Bogota')`,
-        [branchId, orgId, d.branchName.trim(), cleanCode],
+        [branchId, orgId, d.branchName.trim(), finalBranchCode],
       );
 
       await client.query(
@@ -1184,50 +1308,68 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
     }
 
     const branchId = generateUuidV7();
-    const cleanCode = d.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+    let finalCode = "";
 
-    await withTransaction(async (client) => {
-      await client.query(
-        `INSERT INTO branches (id, organization_id, name, code, timezone)
-         VALUES ($1, $2, $3, $4, 'America/Bogota')`,
-        [branchId, targetOrgId, d.name.trim(), cleanCode],
-      );
-
-      await client.query(
-        `INSERT INTO branch_memberships (id, branch_id, user_id, role, permissions)
-         VALUES ($1, $2, $3, 'admin', $4::jsonb)`,
-        [generateUuidV7(), branchId, auth.userId, JSON.stringify(buildRolePermissions("admin"))],
-      );
-
-      for (let i = 1; i <= d.tableCount; i += 1) {
+    try {
+      await withTransaction(async (client) => {
+        finalCode = await allocateUniqueBranchCode(client, d.code, branchId, false);
         await client.query(
-          `INSERT INTO dining_tables (id, branch_id, label, zone, sort_order)
-           VALUES ($1, $2, $3, 'Salón', $4)`,
-          [generateUuidV7(), branchId, `Mesa ${i}`, i],
+          `INSERT INTO branches (id, organization_id, name, code, timezone)
+           VALUES ($1, $2, $3, $4, 'America/Bogota')`,
+          [branchId, targetOrgId, d.name.trim(), finalCode],
         );
-      }
 
-      const defaultPms = [
-        ["Efectivo", "CASH", true, 1],
-        ["Nequi", "NEQUI", false, 2],
-        ["Datáfono", "CARD", false, 3],
-      ] as const;
-      for (const [name, code, isCash, sort] of defaultPms) {
         await client.query(
-          `INSERT INTO payment_methods (id, branch_id, name, code, counts_as_physical_cash, sort_order)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [generateUuidV7(), branchId, name, code, isCash, sort],
+          `INSERT INTO branch_memberships (id, branch_id, user_id, role, permissions)
+           VALUES ($1, $2, $3, 'admin', $4::jsonb)`,
+          [generateUuidV7(), branchId, auth.userId, JSON.stringify(buildRolePermissions("admin"))],
         );
+
+        for (let i = 1; i <= d.tableCount; i += 1) {
+          await client.query(
+            `INSERT INTO dining_tables (id, branch_id, label, zone, sort_order)
+             VALUES ($1, $2, $3, 'Salón', $4)`,
+            [generateUuidV7(), branchId, `Mesa ${i}`, i],
+          );
+        }
+
+        const defaultPms = [
+          ["Efectivo", "CASH", true, 1],
+          ["Nequi", "NEQUI", false, 2],
+          ["Datáfono", "CARD", false, 3],
+        ] as const;
+        for (const [name, code, isCash, sort] of defaultPms) {
+          await client.query(
+            `INSERT INTO payment_methods (id, branch_id, name, code, counts_as_physical_cash, sort_order)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [generateUuidV7(), branchId, name, code, isCash, sort],
+          );
+        }
+
+        await client.query(
+          `INSERT INTO cash_shifts (id, branch_id, opened_by, status, opening_float)
+           VALUES ($1, $2, $3, 'open', $4)`,
+          [generateUuidV7(), branchId, auth.userId, d.openingFloat],
+        );
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg === "INVALID_BRANCH_CODE") {
+        return reply.status(400).send({
+          error: "INVALID_BRANCH_CODE",
+          message: "El código de sucursal debe tener al menos 2 caracteres alfanuméricos.",
+        });
       }
+      if (msg === "BRANCH_CODE_EXISTS" || getPgErrorCode(err) === "23505") {
+        return reply.status(409).send({
+          error: "BRANCH_CODE_EXISTS",
+          message: "Ese código de sucursal ya está en uso. Elige un código único.",
+        });
+      }
+      throw err;
+    }
 
-      await client.query(
-        `INSERT INTO cash_shifts (id, branch_id, opened_by, status, opening_float)
-         VALUES ($1, $2, $3, 'open', $4)`,
-        [generateUuidV7(), branchId, auth.userId, d.openingFloat],
-      );
-    });
-
-    return reply.status(201).send({ id: branchId, name: d.name.trim(), code: cleanCode });
+    return reply.status(201).send({ id: branchId, name: d.name.trim(), code: finalCode });
   });
 
   // === ADMIN: USER MANAGEMENT MODULE ===
@@ -1323,30 +1465,48 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
     const passwordHash = await hashSecret(d.password);
     const pinHash = d.quickPin ? await hashSecret(d.quickPin) : null;
 
-    await withTransaction(async (client) => {
-      await client.query(
-        `INSERT INTO users (id, organization_id, full_name, email, password_hash, quick_pin_hash, is_super_admin, is_active)
-         VALUES ($1, $2, $3, $4, $5, $6, false, true)`,
-        [userId, primaryOrgId, d.fullName.trim(), emailNormalized, passwordHash, pinHash],
-      );
-
-      for (const a of d.assignments) {
-        const branchOwn = await client.query<{ organization_id: string }>(
-          `SELECT organization_id FROM branches WHERE id = $1`,
-          [a.branchId],
-        );
-        const bOrg = branchOwn.rows[0]?.organization_id;
-        if (!bOrg || !adminOrgIds.has(bOrg)) {
-          throw new Error("INVALID_BRANCH_ASSIGNMENT");
-        }
-
+    try {
+      await withTransaction(async (client) => {
         await client.query(
-          `INSERT INTO branch_memberships (id, branch_id, user_id, role, permissions)
-           VALUES ($1, $2, $3, $4, $5::jsonb)`,
-          [generateUuidV7(), a.branchId, userId, a.role, JSON.stringify(buildRolePermissions(a.role))],
+          `INSERT INTO users (id, organization_id, full_name, email, password_hash, quick_pin_hash, is_super_admin, is_active)
+           VALUES ($1, $2, $3, $4, $5, $6, false, true)`,
+          [userId, primaryOrgId, d.fullName.trim(), emailNormalized, passwordHash, pinHash],
         );
+
+        for (const a of d.assignments) {
+          const branchOwn = await client.query<{ organization_id: string }>(
+            `SELECT organization_id FROM branches WHERE id = $1 AND is_active = true`,
+            [a.branchId],
+          );
+          const bOrg = branchOwn.rows[0]?.organization_id;
+          if (!bOrg || !adminOrgIds.has(bOrg)) {
+            throw new Error("INVALID_BRANCH_ASSIGNMENT");
+          }
+
+          await client.query(
+            `INSERT INTO branch_memberships (id, branch_id, user_id, role, permissions)
+             VALUES ($1, $2, $3, $4, $5::jsonb)
+             ON CONFLICT (branch_id, user_id) DO UPDATE
+               SET role = EXCLUDED.role, permissions = EXCLUDED.permissions, is_active = true`,
+            [generateUuidV7(), a.branchId, userId, a.role, JSON.stringify(buildRolePermissions(a.role))],
+          );
+        }
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "INVALID_BRANCH_ASSIGNMENT") {
+        return reply.status(403).send({
+          error: "INVALID_BRANCH_ASSIGNMENT",
+          message: "No tienes permisos para asignar usuarios a esa sucursal.",
+        });
       }
-    });
+      if (getPgErrorCode(err) === "23505") {
+        return reply.status(409).send({
+          error: "EMAIL_ALREADY_EXISTS",
+          message: "Ya existe un usuario con ese correo electrónico.",
+        });
+      }
+      throw err;
+    }
 
     return reply.status(201).send({ id: userId });
   });
@@ -1356,6 +1516,7 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
     if (!auth) return;
 
     const { userId } = request.params as { userId: string };
+    if (!requireValidUuid(reply, userId, "Usuario")) return;
     const parsed = patchUserSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: "INVALID_USER_PATCH", issues: parsed.error.issues });
@@ -1368,6 +1529,16 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
         message: "No puedes desactivar tu propia cuenta de Administrador.",
       });
     }
+    if (
+      userId === auth.userId &&
+      d.assignments &&
+      !d.assignments.some((a) => a.role === "admin")
+    ) {
+      return reply.status(400).send({
+        error: "CANNOT_DEMOTE_SELF",
+        message: "No puedes quitarte el rol de Administrador a ti mismo.",
+      });
+    }
 
     const adminOrgIds = Array.from(
       new Set(auth.memberships.filter((m) => m.role === "admin").map((m) => m.organizationId)),
@@ -1378,61 +1549,83 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
     const nextPinHash =
       d.quickPin === undefined ? undefined : d.quickPin ? await hashSecret(d.quickPin) : null;
 
-    await withTransaction(async (client) => {
-      const check = await client.query(
-        `SELECT DISTINCT u.id
-         FROM users u
-         LEFT JOIN branch_memberships bm ON bm.user_id = u.id
-         LEFT JOIN branches b ON b.id = bm.branch_id
-         WHERE u.id = $1 AND u.is_super_admin = false
-           AND (u.organization_id = ANY($2::uuid[]) OR b.organization_id = ANY($2::uuid[]))`,
-        [userId, adminOrgIds],
-      );
-      if (check.rows.length === 0) {
-        throw new Error("USER_NOT_FOUND");
-      }
-
-      if (d.fullName !== undefined) {
-        await client.query(`UPDATE users SET full_name = $2 WHERE id = $1`, [
-          userId,
-          d.fullName.trim(),
-        ]);
-      }
-      if (nextPasswordHash) {
-        await client.query(`UPDATE users SET password_hash = $2 WHERE id = $1`, [
-          userId,
-          nextPasswordHash,
-        ]);
-      }
-      if (nextPinHash !== undefined) {
-        await client.query(`UPDATE users SET quick_pin_hash = $2 WHERE id = $1`, [
-          userId,
-          nextPinHash,
-        ]);
-      }
-      if (d.isActive !== undefined) {
-        await client.query(`UPDATE users SET is_active = $2 WHERE id = $1`, [userId, d.isActive]);
-      }
-
-      if (d.assignments) {
-        await client.query(`DELETE FROM branch_memberships WHERE user_id = $1`, [userId]);
-        for (const a of d.assignments) {
-          const branchOwn = await client.query<{ organization_id: string }>(
-            `SELECT organization_id FROM branches WHERE id = $1`,
-            [a.branchId],
-          );
-          const bOrg = branchOwn.rows[0]?.organization_id;
-          if (!bOrg || !adminOrgSet.has(bOrg)) {
-            throw new Error("INVALID_BRANCH_ASSIGNMENT");
-          }
-          await client.query(
-            `INSERT INTO branch_memberships (id, branch_id, user_id, role, permissions)
-             VALUES ($1, $2, $3, $4, $5::jsonb)`,
-            [generateUuidV7(), a.branchId, userId, a.role, JSON.stringify(buildRolePermissions(a.role))],
-          );
+    try {
+      await withTransaction(async (client) => {
+        const check = await client.query(
+          `SELECT DISTINCT u.id
+           FROM users u
+           LEFT JOIN branch_memberships bm ON bm.user_id = u.id
+           LEFT JOIN branches b ON b.id = bm.branch_id
+           WHERE u.id = $1 AND u.is_super_admin = false
+             AND (u.organization_id = ANY($2::uuid[]) OR b.organization_id = ANY($2::uuid[]))`,
+          [userId, adminOrgIds],
+        );
+        if (check.rows.length === 0) {
+          throw new Error("USER_NOT_FOUND");
         }
+
+        if (d.fullName !== undefined) {
+          await client.query(`UPDATE users SET full_name = $2 WHERE id = $1`, [
+            userId,
+            d.fullName.trim(),
+          ]);
+        }
+        if (nextPasswordHash) {
+          await client.query(`UPDATE users SET password_hash = $2 WHERE id = $1`, [
+            userId,
+            nextPasswordHash,
+          ]);
+        }
+        if (nextPinHash !== undefined) {
+          await client.query(`UPDATE users SET quick_pin_hash = $2 WHERE id = $1`, [
+            userId,
+            nextPinHash,
+          ]);
+        }
+        if (d.isActive !== undefined) {
+          await client.query(`UPDATE users SET is_active = $2 WHERE id = $1`, [userId, d.isActive]);
+        }
+
+        if (d.assignments) {
+          // Only replace memberships within the admin's own organizations (never wipe other orgs!)
+          await client.query(
+            `DELETE FROM branch_memberships
+             WHERE user_id = $1
+               AND branch_id IN (SELECT id FROM branches WHERE organization_id = ANY($2::uuid[]))`,
+            [userId, adminOrgIds],
+          );
+          for (const a of d.assignments) {
+            const branchOwn = await client.query<{ organization_id: string }>(
+              `SELECT organization_id FROM branches WHERE id = $1 AND is_active = true`,
+              [a.branchId],
+            );
+            const bOrg = branchOwn.rows[0]?.organization_id;
+            if (!bOrg || !adminOrgSet.has(bOrg)) {
+              throw new Error("INVALID_BRANCH_ASSIGNMENT");
+            }
+            await client.query(
+              `INSERT INTO branch_memberships (id, branch_id, user_id, role, permissions)
+               VALUES ($1, $2, $3, $4, $5::jsonb)
+               ON CONFLICT (branch_id, user_id) DO UPDATE
+                 SET role = EXCLUDED.role, permissions = EXCLUDED.permissions, is_active = true`,
+              [generateUuidV7(), a.branchId, userId, a.role, JSON.stringify(buildRolePermissions(a.role))],
+            );
+          }
+        }
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg === "USER_NOT_FOUND") {
+        return reply.status(404).send({ error: "USER_NOT_FOUND", message: "Usuario no encontrado." });
       }
-    });
+      if (msg === "INVALID_BRANCH_ASSIGNMENT") {
+        return reply.status(403).send({
+          error: "INVALID_BRANCH_ASSIGNMENT",
+          message: "No tienes permisos para asignar esa sucursal.",
+        });
+      }
+      throw err;
+    }
 
     return { id: userId };
   });

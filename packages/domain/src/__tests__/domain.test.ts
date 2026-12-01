@@ -11,6 +11,7 @@ import {
   generateUuidV7,
   getQuickPromoOffersForPresentation,
   isPromotionEligibleAt,
+  Money,
   type Ally,
   type Customer,
   type InventoryItem,
@@ -614,6 +615,94 @@ describe("LiquiStock Domain Core", () => {
     expect(mixedPintas.totalDiscount).toBe(14000);
     expect(mixedPintas.allocations).toHaveLength(1);
     expect(mixedPintas.allocations[0]?.lineId).toBe("m2");
+  });
+
+  it("rejects non-finite, negative, or unsafe amounts in Money, CreditGuard, and PromotionEngine", () => {
+    expect(() => Money.fromMajor(Number.NaN)).toThrow();
+    expect(() => Money.fromMajor(Number.POSITIVE_INFINITY)).toThrow();
+    expect(() => Money.fromMajor(1e20)).toThrow();
+    expect(() => Money.fromCents(1.5)).toThrow();
+
+    const whitelisted: Customer = {
+      id: "c-safe",
+      branchId: "b1",
+      fullName: "Cliente Seguro",
+      creditStatus: "whitelist_credit",
+      creditLimit: 200000,
+      currentDebt: 50000,
+    };
+    for (const badAmount of [0, -50000, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const res = evaluateCreditRequest(whitelisted, badAmount);
+      expect(res.allowed).toBe(false);
+      expect(res.code).toBe("INVALID_AMOUNT");
+      expect(res.requiresAdminOverride).toBe(false);
+    }
+
+    const maliciousRules: PromotionRule[] = [
+      {
+        id: "neg-fixed-unit",
+        branchId: "b1",
+        name: "Neg unit price",
+        ruleType: "fixed_price",
+        scopeType: "category",
+        targetId: "cat-1",
+        config: { fixedUnitPrice: -5000 },
+        priority: 1,
+        isStackable: false,
+        isActive: true,
+      },
+      {
+        id: "neg-fixed-amount",
+        branchId: "b1",
+        name: "Neg fixed amount",
+        ruleType: "fixed_discount",
+        scopeType: "category",
+        targetId: "cat-1",
+        config: { fixedAmount: -10000 },
+        priority: 2,
+        isStackable: false,
+        isActive: true,
+      },
+      {
+        id: "neg-percent",
+        branchId: "b1",
+        name: "Neg percent",
+        ruleType: "percentage_discount",
+        scopeType: "category",
+        targetId: "cat-1",
+        config: { percent: -50 },
+        priority: 3,
+        isStackable: false,
+        isActive: true,
+      },
+      {
+        id: "neg-bxgy",
+        branchId: "b1",
+        name: "Neg bxgy",
+        ruleType: "bxgy",
+        scopeType: "category",
+        targetId: "cat-1",
+        config: { buyQty: 2, payQty: -5 },
+        priority: 4,
+        isStackable: false,
+        isActive: true,
+      },
+    ];
+
+    const promoRes = evaluateLinePromotion({
+      line: {
+        categoryId: "cat-1",
+        menuProductId: "prod-1",
+        presentationId: "pres-1",
+        unitPrice: 10000,
+        quantity: 2,
+      },
+      rules: maliciousRules,
+      isoDayOfWeek: 5,
+      currentTimeHHMM: "20:00",
+    });
+    expect(promoRes.discountAmount).toBe(0);
+    expect(promoRes.netTotal).toBe(20000);
   });
 });
 

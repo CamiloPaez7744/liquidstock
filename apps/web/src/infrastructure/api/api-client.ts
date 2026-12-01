@@ -107,10 +107,18 @@ export function getAuthToken(): string | null {
 
 export function resolveImageUrl(imageUrl?: string | null): string | null {
   if (!imageUrl || imageUrl.startsWith("icon:")) return null;
-  if (imageUrl.startsWith("http://") || imageUrl.startsWith("https://") || imageUrl.startsWith("data:")) {
-    return imageUrl;
+  const trimmed = imageUrl.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    return trimmed;
   }
-  return `${API_BASE_URL}${imageUrl}`;
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("/uploads/")) {
+    return `${API_BASE_URL}${trimmed}`;
+  }
+  return null;
 }
 
 export class ApiError extends Error {
@@ -151,13 +159,6 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     },
   });
 
-  if (res.status === 401 && !path.startsWith("/api/v1/auth/")) {
-    clearStoredSession();
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("liquistock:unauthorized"));
-    }
-  }
-
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
     let code: string | null = null;
@@ -174,6 +175,17 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
       const text = await res.text().catch(() => "");
       if (text) message = text;
     }
+
+    // Do not force logout on password-confirmation endpoints (delete/reconcile/purge)
+    const isPasswordConfirmationError =
+      code === "INVALID_ADMIN_PASSWORD" || code === "INVALID_SUPERADMIN_PASSWORD";
+    if (res.status === 401 && !path.startsWith("/api/v1/auth/") && !isPasswordConfirmationError) {
+      clearStoredSession();
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("liquistock:unauthorized"));
+      }
+    }
+
     throw new ApiError(message, res.status, code, details);
   }
   return (await res.json()) as T;

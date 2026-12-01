@@ -12,8 +12,28 @@ export interface AuthTokenPayload {
 
 const DEFAULT_TTL_SECONDS = 60 * 60 * 12; // 12h covers a full bar night shift
 
+const DEV_FALLBACK_SECRET = "liquistock-dev-jwt-secret-change-in-prod";
+
 function getJwtSecret(): string {
-  return process.env.JWT_SECRET || "liquistock-dev-jwt-secret-change-in-prod";
+  const configured = process.env.JWT_SECRET?.trim();
+  if (configured && configured.length >= 16) {
+    return configured;
+  }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "CRITICAL SECURITY ERROR: JWT_SECRET environment variable must be set (min 32 chars) in production.",
+    );
+  }
+  return configured || DEV_FALLBACK_SECRET;
+}
+
+export function assertJwtConfigValid(): void {
+  const configured = process.env.JWT_SECRET?.trim();
+  if (process.env.NODE_ENV === "production" && (!configured || configured.length < 32)) {
+    throw new Error(
+      "CRITICAL SECURITY ERROR: JWT_SECRET must be configured with at least 32 characters in production.",
+    );
+  }
 }
 
 function base64UrlEncode(input: string | Buffer): string {
@@ -66,9 +86,15 @@ export function verifyAuthToken(token: string): AuthTokenPayload | null {
       return null;
     }
 
+    const header = JSON.parse(base64UrlDecode(headerPart)) as { alg?: unknown; typ?: unknown };
+    if (header.alg !== "HS256" || (header.typ !== undefined && header.typ !== "JWT")) {
+      return null;
+    }
+
     const payload = JSON.parse(base64UrlDecode(payloadPart)) as AuthTokenPayload;
-    if (!payload.sub || !payload.exp) return null;
-    if (payload.exp < Math.floor(Date.now() / 1000)) return null;
+    if (typeof payload.sub !== "string" || !payload.sub) return null;
+    if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) return null;
+    if (payload.exp <= Math.floor(Date.now() / 1000)) return null;
 
     return payload;
   } catch {

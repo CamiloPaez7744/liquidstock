@@ -1,21 +1,41 @@
 import { useMemo, useState } from "react";
-import { Eye, EyeOff, ImagePlus, Plus, Search, Tag, X } from "lucide-react";
-import type { DisplayUnit, PresentationGroup } from "@liquistock/domain";
+import { Eye, EyeOff, ImagePlus, Pencil, Plus, Save, Search, Tag, Trash2, X } from "lucide-react";
+import type {
+  DisplayUnit,
+  MenuProduct,
+  PresentationGroup,
+  ProductPresentation,
+} from "@liquistock/domain";
 import { apiFetch } from "../../infrastructure/api/api-client.js";
 import type { useLiquiStock } from "../../infrastructure/sync/useLiquiStock.js";
 import { useFeedback } from "../../shared/components/FeedbackProvider.js";
 import { ProductVisualAvatar } from "../../shared/components/ProductTypeIcon.js";
 import { formatCOP } from "../../shared/lib/format.js";
 import { haptics } from "../../shared/lib/haptics.js";
+import { DeleteWithPasswordModal } from "./DeleteWithPasswordModal.js";
 
 type StoreType = ReturnType<typeof useLiquiStock>;
+
+interface PresEditDraft {
+  id: string;
+  name: string;
+  presentationGroup: PresentationGroup;
+  salePrice: string;
+  inventoryItemId: string;
+  displayQuantity: string;
+  displayUnit: DisplayUnit;
+  pourLossPercent: string;
+  fixedLossBase: string;
+}
 
 export function CatalogPricesTab({
   store,
   branchId,
+  isBranchAdmin = false,
 }: {
   store: StoreType;
   branchId: string;
+  isBranchAdmin?: boolean;
 }) {
   const { toast } = useFeedback();
   const [search, setSearch] = useState("");
@@ -23,19 +43,25 @@ export function CatalogPricesTab({
   const [uploadingProductId, setUploadingProductId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // Admin full inline product/presentation editor
+  const [editingProdId, setEditingProdId] = useState<string | null>(null);
+  const [editProdName, setEditProdName] = useState("");
+  const [editProdCatId, setEditProdCatId] = useState("");
+  const [editPresDrafts, setEditPresDrafts] = useState<PresEditDraft[]>([]);
+  const [deletingProduct, setDeletingProduct] = useState<MenuProduct | null>(null);
+
   // Collapsible form: add presentation to existing product
   const [showAddPres, setShowAddPres] = useState(false);
   const [newPresProductId, setNewPresProductId] = useState("");
-  const [newPresName, setNewPresName] = useState("Jirafa 5 Litros");
-  const [newPresGroup, setNewPresGroup] = useState<PresentationGroup>("jirafa");
-  const [newPresPrice, setNewPresPrice] = useState("115000");
+  const [newPresName, setNewPresName] = useState("Jarra 1.5L");
+  const [newPresGroup, setNewPresGroup] = useState<PresentationGroup>("jarra");
+  const [newPresPrice, setNewPresPrice] = useState("38000");
   const [newPresInvId, setNewPresInvId] = useState("");
   const [newPresUnit, setNewPresUnit] = useState<DisplayUnit>("L");
-  const [newPresQty, setNewPresQty] = useState("5");
-  const [newPresFoamPct, setNewPresFoamPct] = useState("3");
-  const [newPresPurgeMl, setNewPresPurgeMl] = useState("30");
+  const [newPresQty, setNewPresQty] = useState("1.5");
+  const [newPresFoamPct, setNewPresFoamPct] = useState("5");
+  const [newPresPurgeMl, setNewPresPurgeMl] = useState("20");
 
-  // Standard products first (combos/allies have their own centralized tab, but still show here if searched)
   const standardProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return store.menuProducts.filter((p) => {
@@ -71,6 +97,84 @@ export function CatalogPricesTab({
     } finally {
       setSaving(false);
     }
+  };
+
+  const openEditProduct = (prod: MenuProduct, presList: ProductPresentation[]) => {
+    haptics.tap();
+    if (editingProdId === prod.id) {
+      setEditingProdId(null);
+      return;
+    }
+    setEditingProdId(prod.id);
+    setEditProdName(prod.name);
+    setEditProdCatId(prod.categoryId);
+    setEditPresDrafts(
+      presList.map((pr) => ({
+        id: pr.id,
+        name: pr.name,
+        presentationGroup: pr.presentationGroup,
+        salePrice: String(pr.salePrice),
+        inventoryItemId: pr.recipes[0]?.inventoryItemId ?? "",
+        displayQuantity: String(pr.recipes[0]?.displayQuantity ?? 1),
+        displayUnit: pr.recipes[0]?.displayUnit ?? "unit",
+        pourLossPercent: String(pr.recipes[0]?.pourLossPercent ?? 0),
+        fixedLossBase: String(pr.recipes[0]?.fixedLossBase ?? 0),
+      })),
+    );
+  };
+
+  const handleSaveProductEdits = (prod: MenuProduct, originalPresList: ProductPresentation[]) => {
+    if (!editProdName.trim()) return;
+    void runAction(`Producto "${editProdName.trim()}" actualizado`, async () => {
+      if (editProdName.trim() !== prod.name || editProdCatId !== prod.categoryId) {
+        await apiFetch(`/api/v1/branches/${branchId}/products/${prod.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            name: editProdName.trim(),
+            shortLabel: editProdName.trim().slice(0, 14),
+            categoryId: editProdCatId,
+          }),
+        });
+      }
+
+      for (const draft of editPresDrafts) {
+        const orig = originalPresList.find((p) => p.id === draft.id);
+        if (!orig) continue;
+        const recipesPayload =
+          draft.inventoryItemId && Number(draft.displayQuantity) > 0 && orig.recipes.length <= 1
+            ? [
+                {
+                  inventoryItemId: draft.inventoryItemId,
+                  displayUnit: draft.displayUnit,
+                  displayQuantity: Number(draft.displayQuantity),
+                  pourLossPercent: Math.max(0, Number(draft.pourLossPercent) || 0),
+                  fixedLossBase: Math.max(0, Number(draft.fixedLossBase) || 0),
+                },
+              ]
+            : undefined;
+
+        await apiFetch(`/api/v1/branches/${branchId}/presentations/${draft.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            name: draft.name.trim() || orig.name,
+            presentationGroup: draft.presentationGroup,
+            salePrice: Math.max(0, Number(draft.salePrice) || 0),
+            ...(recipesPayload ? { recipes: recipesPayload } : {}),
+          }),
+        });
+      }
+
+      setEditingProdId(null);
+    });
+  };
+
+  const handleDeletePresentation = (presId: string, presName: string) => {
+    void runAction(`Presentación "${presName}" eliminada`, async () => {
+      await apiFetch(`/api/v1/branches/${branchId}/presentations/${presId}`, {
+        method: "DELETE",
+      });
+      setEditPresDrafts((prev) => prev.filter((p) => p.id !== presId));
+    });
   };
 
   const handleUploadImage = async (productId: string, file: File) => {
@@ -131,12 +235,11 @@ export function CatalogPricesTab({
 
   return (
     <div className="space-y-4">
-      {/* Cabecera minimalista + botón para añadir presentación */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="font-display text-base font-bold">Carta, Precios y Fotos del POS</h3>
           <p className="text-xs text-muted-foreground">
-            Edita cualquier precio (se guarda al salir del campo), sube fotos o agrega tamaños a un producto.
+            Edita precios al salir del campo, o usa <strong>Editar</strong> (Admin) para cambiar nombre, categoría, recetas o eliminar.
           </p>
         </div>
         <button
@@ -152,12 +255,11 @@ export function CatalogPricesTab({
         </button>
       </div>
 
-      {/* Formulario desplegable: Añadir Presentación a Producto Existente */}
       {showAddPres && (
         <div className="solid-card space-y-3 rounded-2xl border-primary/30 p-4">
           <p className="flex items-center gap-1.5 text-sm font-bold text-primary">
             <Plus className="h-4 w-4" />
-            Nueva Presentación en Producto Existente (ej. Jirafa 5L, Jarra 1.5L, Shot 2oz)
+            Nueva Presentación en Producto Existente (ej. Jarra 1.5L, Jirafa 3L, Shot 2oz)
           </p>
           <div className="grid gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
             <select
@@ -173,7 +275,7 @@ export function CatalogPricesTab({
             </select>
             <input
               type="text"
-              placeholder="Nombre (ej. Jirafa 5L)"
+              placeholder="Nombre (ej. Jarra 1.5L)"
               value={newPresName}
               onChange={(e) => setNewPresName(e.target.value)}
               className="rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs"
@@ -316,7 +418,6 @@ export function CatalogPricesTab({
         </div>
       </div>
 
-      {/* Grilla de productos con edición rápida de precios y foto */}
       {standardProducts.length === 0 ? (
         <div className="solid-card rounded-2xl p-8 text-center text-xs text-muted-foreground">
           No hay productos que coincidan con este filtro.
@@ -326,11 +427,16 @@ export function CatalogPricesTab({
           {standardProducts.map((prod) => {
             const presList = store.presentations.filter((p) => p.menuProductId === prod.id);
             const catName = store.categories.find((c) => c.id === prod.categoryId)?.name ?? "";
+            const isEditingThis = editingProdId === prod.id;
             return (
               <div
                 key={prod.id}
                 className={`solid-card rounded-2xl p-3.5 ${
-                  prod.isAvailable ? "" : "border-warning/35 opacity-85"
+                  isEditingThis
+                    ? "border-primary/45 ring-1 ring-primary/30"
+                    : prod.isAvailable
+                      ? ""
+                      : "border-warning/35 opacity-85"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -359,7 +465,22 @@ export function CatalogPricesTab({
                       </p>
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex shrink-0 items-center gap-1">
+                    {isBranchAdmin && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        title={isEditingThis ? "Cerrar edición" : "Editar producto y presentaciones"}
+                        onClick={() => openEditProduct(prod, presList)}
+                        className={`press-response flex h-8 w-8 items-center justify-center rounded-xl ${
+                          isEditingThis
+                            ? "bg-primary text-primary-foreground"
+                            : "bg-secondary text-foreground hover:text-primary"
+                        }`}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={saving}
@@ -383,9 +504,11 @@ export function CatalogPricesTab({
                     >
                       {prod.isAvailable ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                     </button>
-                    <label className="press-response flex cursor-pointer items-center gap-1 rounded-xl bg-secondary px-2.5 py-1.5 text-[11px] font-semibold text-primary">
+                    <label className="press-response flex cursor-pointer items-center gap-1 rounded-xl bg-secondary px-2 py-1.5 text-[11px] font-semibold text-primary">
                       <ImagePlus className="h-3.5 w-3.5" />
-                      {uploadingProductId === prod.id ? "Subiendo..." : "Foto"}
+                      <span className="hidden sm:inline">
+                        {uploadingProductId === prod.id ? "..." : "Foto"}
+                      </span>
                       <input
                         type="file"
                         accept="image/*"
@@ -396,55 +519,289 @@ export function CatalogPricesTab({
                         }}
                       />
                     </label>
+                    {isBranchAdmin && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        title="Eliminar producto (requiere contraseña de Administrador)"
+                        onClick={() => {
+                          haptics.tap();
+                          setDeletingProduct(prod);
+                        }}
+                        className="press-response flex h-8 w-8 items-center justify-center rounded-xl bg-destructive/15 text-destructive"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                <div className="mt-3 space-y-1.5">
-                  {presList.map((pr) => (
-                    <div
-                      key={pr.id}
-                      className="flex items-center justify-between gap-2 rounded-xl bg-background/60 px-2.5 py-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <span className="font-semibold">{pr.name}</span>
-                        {pr.recipes[0] && (
-                          <span className="ml-1.5 text-[11px] text-muted-foreground">
-                            ({pr.recipes[0].displayQuantity} {pr.recipes[0].displayUnit}
-                            {pr.recipes[0].pourLossPercent > 0 || pr.recipes[0].fixedLossBase > 0
-                              ? ` · espuma ${pr.recipes[0].pourLossPercent}%${pr.recipes[0].fixedLossBase > 0 ? ` + ${pr.recipes[0].fixedLossBase}ml` : ""}`
-                              : ""}
-                            )
-                          </span>
-                        )}
+                {/* Editor completo en línea para el Administrador */}
+                {isEditingThis && isBranchAdmin ? (
+                  <div className="mt-3 space-y-3 border-t border-white/10 pt-3 text-xs">
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-[11px] text-muted-foreground">
+                          Nombre en Carta POS
+                        </label>
+                        <input
+                          type="text"
+                          value={editProdName}
+                          onChange={(e) => setEditProdName(e.target.value)}
+                          className="w-full rounded-xl border border-white/15 bg-background px-2.5 py-1.5 font-bold"
+                        />
                       </div>
-                      <input
-                        key={`${pr.id}:${pr.salePrice}`}
-                        type="number"
-                        min={0}
-                        defaultValue={pr.salePrice}
-                        onBlur={(e) => {
-                          const v = Number(e.target.value);
-                          if (v >= 0 && v !== pr.salePrice) {
-                            void runAction(`Precio actualizado a ${formatCOP(v)}`, async () => {
-                              await apiFetch(
-                                `/api/v1/branches/${branchId}/presentations/${pr.id}`,
-                                {
-                                  method: "PATCH",
-                                  body: JSON.stringify({ salePrice: v }),
-                                },
-                              );
-                            });
-                          }
-                        }}
-                        className="w-24 rounded-lg border border-white/10 bg-card px-2 py-1 text-right font-bold tabular-nums text-primary"
-                      />
+                      <div>
+                        <label className="mb-1 block text-[11px] text-muted-foreground">
+                          Categoría
+                        </label>
+                        <select
+                          value={editProdCatId}
+                          onChange={(e) => setEditProdCatId(e.target.value)}
+                          className="w-full rounded-xl border border-white/15 bg-background px-2.5 py-1.5"
+                        >
+                          {store.categories.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
-                  ))}
-                </div>
+
+                    <div className="space-y-2">
+                      <p className="text-[11px] font-bold text-primary">
+                        Presentaciones, precios y receta
+                      </p>
+                      {editPresDrafts.map((d, idx) => (
+                        <div
+                          key={d.id}
+                          className="space-y-1.5 rounded-xl border border-white/10 bg-background/60 p-2.5"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={d.name}
+                              onChange={(e) =>
+                                setEditPresDrafts((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, name: e.target.value } : row,
+                                  ),
+                                )
+                              }
+                              className="min-w-28 flex-1 rounded-lg border border-white/15 bg-card px-2 py-1 font-semibold"
+                            />
+                            <select
+                              value={d.presentationGroup}
+                              onChange={(e) =>
+                                setEditPresDrafts((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx
+                                      ? { ...row, presentationGroup: e.target.value as PresentationGroup }
+                                      : row,
+                                  ),
+                                )
+                              }
+                              className="rounded-lg border border-white/15 bg-card px-2 py-1"
+                            >
+                              <option value="vaso">vaso</option>
+                              <option value="pinta">pinta</option>
+                              <option value="jarra">jarra</option>
+                              <option value="jirafa">jirafa</option>
+                              <option value="shot">shot</option>
+                              <option value="trago">trago</option>
+                              <option value="coctel">coctel</option>
+                              <option value="botella">botella</option>
+                              <option value="lata">lata</option>
+                              <option value="combo">combo</option>
+                              <option value="comida">comida</option>
+                              <option value="otro">otro</option>
+                            </select>
+                            <input
+                              type="number"
+                              min={0}
+                              value={d.salePrice}
+                              onChange={(e) =>
+                                setEditPresDrafts((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, salePrice: e.target.value } : row,
+                                  ),
+                                )
+                              }
+                              className="w-24 rounded-lg border border-white/15 bg-card px-2 py-1 text-right font-bold tabular-nums text-primary"
+                            />
+                            {editPresDrafts.length > 1 && (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                title="Eliminar presentación"
+                                onClick={() => handleDeletePresentation(d.id, d.name)}
+                                className="flex h-7 w-7 items-center justify-center rounded-lg bg-destructive/15 text-destructive"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
+
+                          {d.inventoryItemId && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                              <span className="text-muted-foreground">Descuenta:</span>
+                              <input
+                                type="number"
+                                min={0.01}
+                                step="any"
+                                value={d.displayQuantity}
+                                onChange={(e) =>
+                                  setEditPresDrafts((prev) =>
+                                    prev.map((row, i) =>
+                                      i === idx ? { ...row, displayQuantity: e.target.value } : row,
+                                    ),
+                                  )
+                                }
+                                className="w-16 rounded-lg border border-white/10 bg-card px-1.5 py-1 tabular-nums"
+                              />
+                              <select
+                                value={d.displayUnit}
+                                onChange={(e) =>
+                                  setEditPresDrafts((prev) =>
+                                    prev.map((row, i) =>
+                                      i === idx
+                                        ? { ...row, displayUnit: e.target.value as DisplayUnit }
+                                        : row,
+                                    ),
+                                  )
+                                }
+                                className="rounded-lg border border-white/10 bg-card px-1.5 py-1"
+                              >
+                                <option value="ml">ml</option>
+                                <option value="L">L</option>
+                                <option value="oz">oz</option>
+                                <option value="g">g</option>
+                                <option value="kg">kg</option>
+                                <option value="unit">und</option>
+                              </select>
+                              <span className="text-muted-foreground">Espuma%:</span>
+                              <input
+                                type="number"
+                                min={0}
+                                max={50}
+                                value={d.pourLossPercent}
+                                onChange={(e) =>
+                                  setEditPresDrafts((prev) =>
+                                    prev.map((row, i) =>
+                                      i === idx ? { ...row, pourLossPercent: e.target.value } : row,
+                                    ),
+                                  )
+                                }
+                                className="w-14 rounded-lg border border-white/10 bg-card px-1.5 py-1 tabular-nums"
+                              />
+                              <span className="text-muted-foreground">Purga:</span>
+                              <input
+                                type="number"
+                                min={0}
+                                value={d.fixedLossBase}
+                                onChange={(e) =>
+                                  setEditPresDrafts((prev) =>
+                                    prev.map((row, i) =>
+                                      i === idx ? { ...row, fixedLossBase: e.target.value } : row,
+                                    ),
+                                  )
+                                }
+                                className="w-14 rounded-lg border border-white/10 bg-card px-1.5 py-1 tabular-nums"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingProdId(null)}
+                        className="rounded-xl bg-secondary px-3 py-1.5 font-bold text-muted-foreground"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving || !editProdName.trim()}
+                        onClick={() => handleSaveProductEdits(prod, presList)}
+                        className="press-response flex items-center gap-1 rounded-xl bg-primary px-4 py-1.5 font-bold text-primary-foreground disabled:opacity-50"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        Guardar Cambios
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-3 space-y-1.5">
+                    {presList.map((pr) => (
+                      <div
+                        key={pr.id}
+                        className="flex items-center justify-between gap-2 rounded-xl bg-background/60 px-2.5 py-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-semibold">{pr.name}</span>
+                          {pr.recipes[0] && (
+                            <span className="ml-1.5 text-[11px] text-muted-foreground">
+                              ({pr.recipes[0].displayQuantity} {pr.recipes[0].displayUnit}
+                              {pr.recipes[0].pourLossPercent > 0 || pr.recipes[0].fixedLossBase > 0
+                                ? ` · espuma ${pr.recipes[0].pourLossPercent}%${pr.recipes[0].fixedLossBase > 0 ? ` + ${pr.recipes[0].fixedLossBase}ml` : ""}`
+                                : ""}
+                              )
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          key={`${pr.id}:${pr.salePrice}`}
+                          type="number"
+                          min={0}
+                          defaultValue={pr.salePrice}
+                          onBlur={(e) => {
+                            const v = Number(e.target.value);
+                            if (v >= 0 && v !== pr.salePrice) {
+                              void runAction(`Precio actualizado a ${formatCOP(v)}`, async () => {
+                                await apiFetch(
+                                  `/api/v1/branches/${branchId}/presentations/${pr.id}`,
+                                  {
+                                    method: "PATCH",
+                                    body: JSON.stringify({ salePrice: v }),
+                                  },
+                                );
+                              });
+                            }
+                          }}
+                          className="w-24 rounded-lg border border-white/10 bg-card px-2 py-1 text-right font-bold tabular-nums text-primary"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })}
         </div>
+      )}
+
+      {deletingProduct && isBranchAdmin && (
+        <DeleteWithPasswordModal
+          title="Eliminar producto de Carta"
+          itemName={deletingProduct.name}
+          description="El producto y sus presentaciones dejarán de aparecer en la Carta y en el POS. Las ventas pasadas se conservan intactas."
+          endpoint={`/api/v1/branches/${branchId}/products/${deletingProduct.id}/delete`}
+          onClose={() => setDeletingProduct(null)}
+          onDeleted={async () => {
+            const name = deletingProduct.name;
+            setEditingProdId(null);
+            await store.refresh();
+            toast({
+              kind: "info",
+              title: "Producto eliminado",
+              description: `${name} fue retirado de la carta.`,
+            });
+          }}
+        />
       )}
     </div>
   );

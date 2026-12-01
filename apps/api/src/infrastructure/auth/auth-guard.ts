@@ -34,13 +34,20 @@ declare module "fastify" {
   }
 }
 
-export function extractBearerToken(request: FastifyRequest): string | null {
+export function extractBearerToken(
+  request: FastifyRequest,
+  options?: { allowQueryToken?: boolean },
+): string | null {
   const header = request.headers.authorization;
   if (header && header.startsWith("Bearer ")) {
     return header.slice(7).trim();
   }
-  const query = request.query as { token?: string } | undefined;
-  if (query?.token) return query.token;
+  if (options?.allowQueryToken) {
+    const query = request.query as { token?: string } | undefined;
+    if (typeof query?.token === "string" && query.token.trim()) {
+      return query.token.trim();
+    }
+  }
   return null;
 }
 

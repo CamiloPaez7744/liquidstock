@@ -98,7 +98,7 @@ export function useLiquiStock(branchId: string, authenticatedUserId: string) {
     try {
       // Flush pending local commands BEFORE pulling server snapshot so local drafts win
       await syncEngine.flushOutbox(branchId);
-      const pending = await syncEngine.refreshPendingCount();
+      const pending = await syncEngine.refreshPendingCount(branchId);
 
       const data = await apiFetch<BootstrapResponse>(`/api/v1/branches/${branchId}/bootstrap`);
       setActiveShift(data.activeShift ?? null);
@@ -156,11 +156,16 @@ export function useLiquiStock(branchId: string, authenticatedUserId: string) {
 
           // Only replace open tables/orders when outbox is clean to avoid overwriting offline drafts
           if (pending === 0) {
+            const existingSubIds = (
+              await localDb.subAccounts.where("branchId").equals(branchId).primaryKeys()
+            ) as string[];
+            if (existingSubIds.length > 0) {
+              await localDb.orderItems.where("subAccountId").anyOf(existingSubIds).delete();
+            }
             await localDb.tableSessions.where("branchId").equals(branchId).delete();
             await localDb.tableSessions.bulkPut(data.openTableSessions);
             await localDb.subAccounts.where("branchId").equals(branchId).delete();
             await localDb.subAccounts.bulkPut(data.openSubAccounts);
-            await localDb.orderItems.clear();
             await localDb.orderItems.bulkPut(data.openOrderItems);
           }
         },
@@ -182,13 +187,18 @@ export function useLiquiStock(branchId: string, authenticatedUserId: string) {
             "rw",
             [localDb.syncOutbox, localDb.tableSessions, localDb.subAccounts, localDb.orderItems],
             async () => {
+              const existingSubIds = (
+                await localDb.subAccounts.where("branchId").equals(branchId).primaryKeys()
+              ) as string[];
               await localDb.syncOutbox.where("branchId").equals(branchId).delete();
               await localDb.tableSessions.where("branchId").equals(branchId).delete();
               await localDb.subAccounts.where("branchId").equals(branchId).delete();
-              await localDb.orderItems.clear();
+              if (existingSubIds.length > 0) {
+                await localDb.orderItems.where("subAccountId").anyOf(existingSubIds).delete();
+              }
             },
           );
-          await syncEngine.refreshPendingCount();
+          await syncEngine.refreshPendingCount(branchId);
           await hydrateFromServer();
         })();
         return;
@@ -270,10 +280,15 @@ export function useLiquiStock(branchId: string, authenticatedUserId: string) {
       [branchId],
     ) ?? [];
   const orderItems =
-    useLiveQuery(
-      () => localDb.orderItems.filter((i) => i.status === "active").toArray(),
-      [],
-    ) ?? [];
+    useLiveQuery(async () => {
+      const branchSubIds = new Set(
+        (await localDb.subAccounts.where("branchId").equals(branchId).primaryKeys()) as string[],
+      );
+      if (branchSubIds.size === 0) return [];
+      return localDb.orderItems
+        .filter((i) => i.status === "active" && branchSubIds.has(i.subAccountId))
+        .toArray();
+    }, [branchId]) ?? [];
 
   const featureFlags = branch?.featureFlags ?? DEFAULT_BRANCH_FEATURE_FLAGS;
 
@@ -523,7 +538,7 @@ export function useLiquiStock(branchId: string, authenticatedUserId: string) {
       comboTemplate?: ComboTemplate | null,
     ) => {
       const orderItemId = generateUuidV7();
-      const { isoDay, hhmm, yyyymmdd } = getCurrentIsoDayAndTime();
+      const { isoDay, hhmm, yyyymmdd } = getCurrentIsoDayAndTime(branch?.timezone);
       const unitPrice = comboTemplate
         ? computeComboTemplatePrice(comboTemplate, presentation.salePrice)
         : presentation.salePrice;
@@ -855,9 +870,9 @@ export function useLiquiStock(branchId: string, authenticatedUserId: string) {
       const item = await localDb.orderItems.get(orderItemId);
       if (!item) return;
 
-      const gross = item.unitPriceSnap * item.quantity;
-      const clampedNet = Math.max(0, Math.min(gross, Math.round(newLineTotal)));
-      const discount = Math.max(0, gross - clampedNet);
+      const gross = Math.round(item.unitPriceSnap * item.quantity * 100) / 100;
+      const clampedNet = Math.max(0, Math.min(gross, Math.round(newLineTotal * 100) / 100));
+      const discount = Math.round(Math.max(0, gross - clampedNet) * 100) / 100;
 
       await localDb.transaction(
         "rw",

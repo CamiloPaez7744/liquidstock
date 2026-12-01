@@ -15,11 +15,13 @@ import {
   MinusCircle,
   Package,
   PackagePlus,
+  Pencil,
   Plus,
   RefreshCw,
   Scale,
   Search,
   Tag,
+  Trash2,
   X,
 } from "lucide-react";
 import type { MenuProduct } from "@liquistock/domain";
@@ -32,6 +34,8 @@ import { haptics } from "../../shared/lib/haptics.js";
 import { CatalogPricesTab } from "./CatalogPricesTab.js";
 import { CentralizedCombosTab } from "./CentralizedCombosTab.js";
 import { ComposedRecipeModal } from "./ComposedRecipeModal.js";
+import { DeleteWithPasswordModal } from "./DeleteWithPasswordModal.js";
+import { EditInventoryItemModal } from "./EditInventoryItemModal.js";
 import { NewInventoryItemModal } from "./NewInventoryItemModal.js";
 import { ReconcileStockModal } from "./ReconcileStockModal.js";
 
@@ -70,6 +74,8 @@ export function InventoryView({
   const { toast } = useFeedback();
   const [activeTab, setActiveTab] = useState<StockTab>("inventory");
   const [showReconcileModal, setShowReconcileModal] = useState(false);
+  const [showEditItemModal, setShowEditItemModal] = useState(false);
+  const [showDeleteItemModal, setShowDeleteItemModal] = useState(false);
   const [ledger, setLedger] = useState<LedgerEntryRow[]>([]);
   const [ledgerTotal, setLedgerTotal] = useState(0);
   const [ledgerHasMore, setLedgerHasMore] = useState(false);
@@ -687,20 +693,45 @@ export function InventoryView({
               </p>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
             {isBranchAdmin && (
-              <button
-                type="button"
-                onClick={() => {
-                  haptics.tap();
-                  setShowReconcileModal(true);
-                }}
-                title="Corregir stock físico real (requiere contraseña de Administrador)"
-                className="press-response flex min-h-9 items-center gap-1.5 rounded-xl border border-warning/40 bg-warning/15 px-3 text-xs font-bold text-warning"
-              >
-                <Scale className="h-3.5 w-3.5" />
-                Corregir Stock
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.tap();
+                    setShowEditItemModal(true);
+                  }}
+                  title="Editar nombre, stock mínimo, merma y formatos de compra"
+                  className="press-response flex min-h-9 items-center gap-1 rounded-xl bg-secondary px-2.5 text-xs font-bold text-foreground hover:text-primary"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  Editar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.tap();
+                    setShowReconcileModal(true);
+                  }}
+                  title="Corregir stock físico real (requiere contraseña de Administrador)"
+                  className="press-response flex min-h-9 items-center gap-1 rounded-xl border border-warning/40 bg-warning/15 px-2.5 text-xs font-bold text-warning"
+                >
+                  <Scale className="h-3.5 w-3.5" />
+                  Cuadrar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.tap();
+                    setShowDeleteItemModal(true);
+                  }}
+                  title="Eliminar producto del stock (requiere contraseña de Administrador)"
+                  className="press-response flex h-9 w-9 items-center justify-center rounded-xl bg-destructive/15 text-destructive"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </>
             )}
             {inMobileSheet && (
               <button
@@ -1247,7 +1278,7 @@ export function InventoryView({
       </div>
 
       {activeTab === "catalog" ? (
-        <CatalogPricesTab store={store} branchId={branchId} />
+        <CatalogPricesTab store={store} branchId={branchId} isBranchAdmin={isBranchAdmin} />
       ) : activeTab === "combos" ? (
         <CentralizedCombosTab store={store} branchId={branchId} />
       ) : (
@@ -1711,6 +1742,42 @@ export function InventoryView({
               kind: "success",
               title: "Stock cuadrado y auditado",
               description: `${activeItem.name}: ${formatBaseQuantity(res.previousStockBase, activeItem.baseUnit)} → ${formatBaseQuantity(res.nextStockBase, activeItem.baseUnit)} (${res.deltaBase >= 0 ? "+" : ""}${formatBaseQuantity(res.deltaBase, activeItem.baseUnit)})`,
+            });
+          }}
+        />
+      )}
+
+      {showEditItemModal && activeItem && isBranchAdmin && (
+        <EditInventoryItemModal
+          branchId={branchId}
+          item={activeItem}
+          purchasePresentations={itemPresentations}
+          onClose={() => setShowEditItemModal(false)}
+          onSaved={async (msg) => {
+            await Promise.all([store.refresh(), loadLedger()]);
+            toast({ kind: "success", title: "Stock actualizado", description: msg });
+          }}
+        />
+      )}
+
+      {showDeleteItemModal && activeItem && isBranchAdmin && (
+        <DeleteWithPasswordModal
+          title="Eliminar insumo / producto"
+          itemName={activeItem.name}
+          description="El insumo dejará de aparecer en Stock y en el POS. Las ventas pasadas, cierres de caja y el historial Kardex se conservan intactos para auditoría."
+          endpoint={`/api/v1/branches/${branchId}/inventory/items/${activeItem.id}/delete`}
+          showDeleteLinkedOption
+          linkedProductsCount={(linkedProductsByItemId.get(activeItem.id) ?? []).length}
+          onClose={() => setShowDeleteItemModal(false)}
+          onDeleted={async () => {
+            const deletedName = activeItem.name;
+            setSelectedItemId("");
+            setMobileDetailOpen(false);
+            await Promise.all([store.refresh(), loadLedger()]);
+            toast({
+              kind: "info",
+              title: "Producto eliminado",
+              description: `${deletedName} fue retirado del stock y de la carta.`,
             });
           }}
         />

@@ -11,6 +11,7 @@ import {
   ensureBranchVaultAccount,
   getBranchOpenShiftStatus,
 } from "../../../infrastructure/db/treasury.js";
+import { requireValidUuid } from "../validation.js";
 
 export async function registerBootstrapRoutes(app: FastifyInstance) {
   app.get("/api/v1/branches", async (request, reply) => {
@@ -22,7 +23,11 @@ export async function registerBootstrapRoutes(app: FastifyInstance) {
               b.feature_flags AS "featureFlags", b.is_active AS "isActive", bm.role
        FROM branches b
        JOIN branch_memberships bm ON bm.branch_id = b.id
-       WHERE bm.user_id = $1 AND bm.is_active = true AND b.is_active = true
+       JOIN organizations o ON o.id = b.organization_id
+       WHERE bm.user_id = $1
+         AND bm.is_active = true
+         AND b.is_active = true
+         AND o.approval_status = 'approved'
        ORDER BY b.created_at ASC`,
       [auth.userId],
     );
@@ -35,6 +40,7 @@ export async function registerBootstrapRoutes(app: FastifyInstance) {
    */
   app.get("/api/v1/branches/:branchId/bootstrap", async (request, reply) => {
     const { branchId } = request.params as { branchId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal")) return;
     const auth = await requireBranchRole(request, reply, branchId, ["admin", "cashier", "waiter"]);
     if (!auth) return;
 
@@ -110,16 +116,19 @@ export async function registerBootstrapRoutes(app: FastifyInstance) {
                 to_char(available_from, 'HH24:MI') AS "availableFrom",
                 to_char(available_until, 'HH24:MI') AS "availableUntil",
                 is_available AS "isAvailable", sort_order AS "sortOrder"
-         FROM menu_products WHERE branch_id = $1 ORDER BY sort_order ASC, name ASC`,
+         FROM menu_products WHERE branch_id = $1 AND is_active = true ORDER BY sort_order ASC, name ASC`,
         [branchId],
       ),
       db.query(
-        `SELECT id, branch_id AS "branchId", menu_product_id AS "menuProductId", name,
-                short_label AS "shortLabel", presentation_group AS "presentationGroup",
-                image_url AS "imageUrl", sale_price::float8 AS "salePrice",
-                ally_id AS "allyId", ally_payout_amount::float8 AS "allyPayoutAmount",
-                is_available AS "isAvailable", sort_order AS "sortOrder"
-         FROM product_presentations WHERE branch_id = $1 ORDER BY sort_order ASC, sale_price ASC`,
+        `SELECT pp.id, pp.branch_id AS "branchId", pp.menu_product_id AS "menuProductId", pp.name,
+                pp.short_label AS "shortLabel", pp.presentation_group AS "presentationGroup",
+                pp.image_url AS "imageUrl", pp.sale_price::float8 AS "salePrice",
+                pp.ally_id AS "allyId", pp.ally_payout_amount::float8 AS "allyPayoutAmount",
+                pp.is_available AS "isAvailable", pp.sort_order AS "sortOrder"
+         FROM product_presentations pp
+         JOIN menu_products mp ON mp.id = pp.menu_product_id
+         WHERE pp.branch_id = $1 AND pp.is_active = true AND mp.is_active = true
+         ORDER BY pp.sort_order ASC, pp.sale_price ASC`,
         [branchId],
       ),
       db.query(
@@ -129,7 +138,7 @@ export async function registerBootstrapRoutes(app: FastifyInstance) {
                 pr.fixed_loss_base::float8 AS "fixedLossBase"
          FROM presentation_recipes pr
          JOIN product_presentations pp ON pp.id = pr.presentation_id
-         WHERE pp.branch_id = $1`,
+         WHERE pp.branch_id = $1 AND pp.is_active = true`,
         [branchId],
       ),
       db.query(
@@ -149,7 +158,7 @@ export async function registerBootstrapRoutes(app: FastifyInstance) {
                 pp.is_default AS "isDefault"
          FROM purchase_presentations pp
          JOIN inventory_items ii ON ii.id = pp.inventory_item_id
-         WHERE ii.branch_id = $1`,
+         WHERE ii.branch_id = $1 AND ii.is_active = true`,
         [branchId],
       ),
       db.query(
@@ -272,7 +281,7 @@ export async function registerBootstrapRoutes(app: FastifyInstance) {
       name: a.name,
       contactPhone: a.contactPhone,
       operatingSchedule: {
-        daysOfWeek: a.operatingDays ?? null,
+        daysOfWeek: Array.isArray(a.operatingDays) ? a.operatingDays.map(Number) : null,
         openTime: a.openTime ?? null,
         closeTime: a.closeTime ?? null,
       },
@@ -314,7 +323,10 @@ export async function registerBootstrapRoutes(app: FastifyInstance) {
       customers: customersRes.rows,
       paymentMethods: posPaymentMethods,
       treasuryAccounts: allAccounts,
-      promotionRules: promotionsRes.rows,
+      promotionRules: promotionsRes.rows.map((r) => ({
+        ...r,
+        daysOfWeek: Array.isArray(r.daysOfWeek) ? r.daysOfWeek.map(Number) : null,
+      })),
       comboTemplates: comboTemplatesRes.rows,
       openTableSessions: sessionsRes.rows,
       openSubAccounts: subAccountsRes.rows,

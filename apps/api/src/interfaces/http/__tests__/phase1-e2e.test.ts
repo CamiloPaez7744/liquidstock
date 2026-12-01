@@ -497,7 +497,10 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
         ],
       },
     });
-    expect(blackRes.statusCode).toBe(500);
+    expect(blackRes.statusCode).toBe(200);
+    const blackReceipt = blackRes.json().receipts[0];
+    expect(blackReceipt.status).toBe("rejected");
+    expect(blackReceipt.errorCode).toBe("BLOCKED_BLACKLIST");
 
     const shiftRes = await app.inject({
       method: "GET",
@@ -1918,5 +1921,137 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
     expect(houseComboLine?.lineTotal).toBe(35000);
     expect(houseComboLine?.presentationNameSnap).toContain("2×");
     expect(houseComboLine?.presentationNameSnap).toContain("Empanadas");
+
+    // 12) Branch Timezone (America/Bogota) Promotion Discount E2E across UTC midnight boundary!
+    // Tuesday 2026-12-01 20:30 America/Bogota == Wednesday 2026-12-02T01:30:00.000Z in UTC!
+    const tzPromoRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/promotions`,
+      headers: authHeader(adminToken),
+      payload: {
+        name: "Martes Noche 2x1",
+        ruleType: "bxgy",
+        scopeType: "presentation",
+        applicationMode: "automatic",
+        targetId: ipaPresId,
+        daysOfWeek: [2], // Tuesday in Bogota
+        startTime: "19:00",
+        endTime: "22:00",
+        validFrom: "2026-12-01",
+        validUntil: "2026-12-01",
+        config: { buyQty: 2, payQty: 1, minQuantity: 1 },
+        priority: 1,
+      },
+    });
+    expect(tzPromoRes.statusCode).toBe(201);
+    const tzPromoId = tzPromoRes.json().id as string;
+
+    const tzSessId = generateUuidV7();
+    const tzSubId = generateUuidV7();
+    const tzOrderItemId = generateUuidV7();
+    const [tzk1, tzk2] = [generateUuidV7(), generateUuidV7()].sort() as [string, string];
+    const tzSync = await app.inject({
+      method: "POST",
+      url: "/api/v1/sync/batch",
+      headers: authHeader(waiterToken),
+      payload: {
+        branchId,
+        deviceId: "bogota-night-pos",
+        commands: [
+          {
+            idempotencyKey: tzk1,
+            branchId,
+            deviceId: "bogota-night-pos",
+            userId: adminUserId,
+            commandType: "OPEN_TABLE_SESSION",
+            clientHlc: "2026-12-02T01:30:00.000Z", // 20:30 Bogota (Tue Dec 1)
+            payload: { tableSessionId: tzSessId, diningTableId: null, subAccountId: tzSubId, label: "Mesa 2x1 TZ" },
+          },
+          {
+            idempotencyKey: tzk2,
+            branchId,
+            deviceId: "bogota-night-pos",
+            userId: adminUserId,
+            commandType: "ADD_ORDER_ITEM",
+            clientHlc: "2026-12-02T01:30:00.000Z", // 20:30 Bogota (Tue Dec 1)
+            payload: {
+              orderItemId: tzOrderItemId,
+              subAccountId: tzSubId,
+              presentationId: ipaPresId,
+              quantity: 2,
+              forcedPromotionRuleId: tzPromoId,
+            },
+          },
+        ],
+      },
+    });
+    expect(tzSync.statusCode).toBe(200);
+
+    const tzItemRow = await db.query<{
+      unit_price_snap: string;
+      discount_amount: string;
+      line_total: string;
+      promotion_rule_id: string | null;
+    }>(
+      `SELECT unit_price_snap::text, discount_amount::text, line_total::text, promotion_rule_id
+       FROM order_items WHERE id = $1`,
+      [tzOrderItemId],
+    );
+    const tzUnit = Number(tzItemRow.rows[0]?.unit_price_snap ?? "0");
+    expect(tzItemRow.rows[0]?.promotion_rule_id).toBe(tzPromoId);
+    expect(Number(tzItemRow.rows[0]?.discount_amount)).toBe(tzUnit);
+    expect(Number(tzItemRow.rows[0]?.line_total)).toBe(tzUnit);
+
+    // 13) Admin full edit of inventory item + password-protected delete (soft-archive preserving Kardex)
+    const editInvRes = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/branches/${branchId}/inventory/items/${empanadaId}`,
+      headers: authHeader(adminToken),
+      payload: {
+        name: "Empanadas Artesanales Editadas",
+        minStockBase: 8,
+        defaultPourLossPercent: 0,
+      },
+    });
+    expect(editInvRes.statusCode).toBe(200);
+    expect(editInvRes.json().name).toBe("Empanadas Artesanales Editadas");
+
+    // Non-admin cannot delete (403)
+    const waiterDelete = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/inventory/items/${empanadaId}/delete`,
+      headers: authHeader(waiterToken),
+      payload: { adminPassword: "PasswordSegura123" },
+    });
+    expect(waiterDelete.statusCode).toBe(403);
+
+    // Admin wrong password blocked (401)
+    const wrongPassDelete = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/inventory/items/${empanadaId}/delete`,
+      headers: authHeader(adminToken),
+      payload: { adminPassword: "BadPassword000" },
+    });
+    expect(wrongPassDelete.statusCode).toBe(401);
+    expect(wrongPassDelete.json().error).toBe("INVALID_ADMIN_PASSWORD");
+
+    // Admin valid password deletes/archives cleanly (200)
+    const validDelete = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/inventory/items/${empanadaId}/delete`,
+      headers: authHeader(adminToken),
+      payload: { adminPassword: "PasswordSegura123", deleteLinkedProducts: true },
+    });
+    expect(validDelete.statusCode).toBe(200);
+    expect(validDelete.json().deleted).toBe(true);
+
+    const postDeleteBoot = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    expect(
+      (postDeleteBoot.json().inventoryItems as Array<{ id: string }>).some((i) => i.id === empanadaId),
+    ).toBe(false);
   });
 });

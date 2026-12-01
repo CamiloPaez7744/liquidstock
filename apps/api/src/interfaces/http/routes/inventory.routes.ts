@@ -13,6 +13,14 @@ import {
 import { verifySecret } from "../../../infrastructure/auth/crypto.js";
 import { db, withTransaction } from "../../../infrastructure/db/pool.js";
 import { branchHub } from "../../../infrastructure/realtime/branch-hub.js";
+import {
+  boundedMoneyNonNegSchema,
+  boundedQtyNonNegSchema,
+  boundedQtyPositiveSchema,
+  isValidUuid,
+  requireValidUuid,
+  safeImageUrlSchema,
+} from "../validation.js";
 
 const presentationGroupEnum = z.enum([
   "vaso",
@@ -31,37 +39,37 @@ const presentationGroupEnum = z.enum([
 
 const purchasePresentationInputSchema = z.object({
   name: z.string().min(1).max(80),
-  factorToBase: z.number().positive(),
-  lastPurchaseCost: z.number().min(0).optional().nullable(),
+  factorToBase: boundedQtyPositiveSchema,
+  lastPurchaseCost: boundedMoneyNonNegSchema.optional().nullable(),
   isDefault: z.boolean().optional(),
 });
 
 const quickMenuPresentationSchema = z.object({
   name: z.string().min(1).max(100),
   presentationGroup: presentationGroupEnum,
-  salePrice: z.number().min(0),
+  salePrice: boundedMoneyNonNegSchema,
   displayUnit: z.enum(["ml", "oz", "L", "g", "kg", "unit"]),
-  displayQuantity: z.number().positive(),
-  pourLossPercent: z.number().min(0).max(100).default(0),
-  fixedLossBase: z.number().min(0).default(0),
+  displayQuantity: boundedQtyPositiveSchema,
+  pourLossPercent: z.number().finite().min(0).max(100).default(0),
+  fixedLossBase: z.number().finite().min(0).max(100_000).default(0),
 });
 
 const purchaseFinanceSchema = z.object({
   paymentStatus: z.enum(["none", "paid", "pending", "partial"]).default("none"),
   paymentMethodId: z.string().uuid().optional().nullable(),
-  paidAmount: z.number().min(0).optional(),
+  paidAmount: boundedMoneyNonNegSchema.optional(),
   supplierName: z.string().trim().max(120).optional().nullable(),
 });
 
 const createInventoryItemSchema = z
   .object({
     name: z.string().min(1).max(120),
-    sku: z.string().optional().nullable(),
+    sku: z.string().max(60).optional().nullable(),
     baseUnit: z.enum(["ml", "g", "unit"]),
-    initialStockBase: z.number().min(0).default(0),
-    initialTotalCost: z.number().min(0).default(0),
-    minStockBase: z.number().min(0).default(0),
-    defaultPourLossPercent: z.number().min(0).max(100).default(0),
+    initialStockBase: boundedQtyNonNegSchema.default(0),
+    initialTotalCost: boundedMoneyNonNegSchema.default(0),
+    minStockBase: boundedQtyNonNegSchema.default(0),
+    defaultPourLossPercent: z.number().finite().min(0).max(100).default(0),
     isKeg: z.boolean().default(false),
     userId: z.string().uuid().optional(),
     purchasePresentation: purchasePresentationInputSchema.optional(),
@@ -72,7 +80,7 @@ const createInventoryItemSchema = z
         categoryId: z.string().uuid().optional(),
         newCategoryName: z.string().min(1).max(60).optional(),
         productName: z.string().min(1).max(120).optional(),
-        imageUrl: z.string().max(500).optional().nullable(),
+        imageUrl: safeImageUrlSchema.optional().nullable(),
         editionTag: z.string().max(32).optional().nullable(),
         isAvailable: z.boolean().optional(),
         presentations: z.array(quickMenuPresentationSchema).min(1),
@@ -86,9 +94,9 @@ const movementSchema = z
     inventoryItemId: z.string().uuid(),
     movementType: z.enum(["purchase", "waste", "manual_adjustment"]),
     presentationId: z.string().uuid().optional().nullable(),
-    presentationUnits: z.number().positive().optional(),
-    quantityBase: z.number().optional(),
-    totalCost: z.number().min(0).optional(),
+    presentationUnits: boundedQtyPositiveSchema.optional(),
+    quantityBase: z.number().finite().min(-99_999_999).max(99_999_999).optional(),
+    totalCost: boundedMoneyNonNegSchema.optional(),
     reason: z.string().min(1).max(200),
     userId: z.string().uuid().optional(),
   })
@@ -174,7 +182,10 @@ async function recordPurchaseFinancialImpact(
   let cashExpenseId: string | null = null;
   let supplierPayableId: string | null = null;
 
-  if (actualPaid > 0 && paymentMethodId) {
+  if (actualPaid > 0) {
+    if (!paymentMethodId) {
+      throw new Error("PAYMENT_METHOD_REQUIRED");
+    }
     const pmOk = await client.query(
       `SELECT 1 FROM payment_methods WHERE id = $1 AND branch_id = $2 AND is_active = true`,
       [paymentMethodId, branchId],
@@ -337,6 +348,13 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       // Optional 1-step publish to POS menu (product + sellable presentations + recipes)
       if (d.publishToMenu) {
         let categoryId = d.publishToMenu.categoryId ?? null;
+        if (categoryId) {
+          const catOwn = await client.query(
+            `SELECT 1 FROM categories WHERE id = $1 AND branch_id = $2 AND is_active = true`,
+            [categoryId, branchId],
+          );
+          if (catOwn.rows.length === 0) throw new Error("INVALID_CATEGORY");
+        }
         if (!categoryId && d.publishToMenu.newCategoryName) {
           categoryId = generateUuidV7();
           createdCategoryId = categoryId;
@@ -443,6 +461,9 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     "/api/v1/branches/:branchId/inventory/items/:itemId/purchase-presentations",
     async (request, reply) => {
       const { branchId, itemId } = request.params as { branchId: string; itemId: string };
+      if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, itemId, "Insumo")) {
+        return;
+      }
       const auth = await requireBranchModulePermission(request, reply, branchId, "inventory", "edit");
       if (!auth) return;
 
@@ -481,6 +502,351 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     },
   );
 
+  // Admin full edit of an inventory item (name, SKU, min stock, pour loss %, keg flag, avg unit cost)
+  app.patch("/api/v1/branches/:branchId/inventory/items/:itemId", async (request, reply) => {
+    const { branchId, itemId } = request.params as { branchId: string; itemId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, itemId, "Insumo")) {
+      return;
+    }
+    const auth = await requireBranchRole(request, reply, branchId, ["admin"]);
+    if (!auth) return;
+
+    const parsed = z
+      .object({
+        name: z.string().trim().min(1).max(120).optional(),
+        sku: z.string().trim().max(60).optional().nullable(),
+        minStockBase: boundedQtyNonNegSchema.optional(),
+        defaultPourLossPercent: z.number().finite().min(0).max(100).optional(),
+        isKeg: z.boolean().optional(),
+        avgUnitCostBase: boundedMoneyNonNegSchema.optional(),
+        syncLinkedProductName: z.boolean().optional(),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: "INVALID_INVENTORY_PATCH",
+        message: "Verifica los datos del insumo.",
+        issues: parsed.error.issues,
+      });
+    }
+
+    const d = parsed.data;
+    const hasSku = Object.prototype.hasOwnProperty.call(d, "sku");
+    try {
+      const updated = await withTransaction(async (client) => {
+        const res = await client.query<{ id: string; name: string }>(
+          `UPDATE inventory_items
+           SET name = COALESCE($3, name),
+               sku = CASE WHEN $4::boolean THEN $5 ELSE sku END,
+               min_stock_base = COALESCE($6, min_stock_base),
+               default_pour_loss_pct = COALESCE($7, default_pour_loss_pct),
+               is_keg = COALESCE($8, is_keg),
+               avg_unit_cost_base = COALESCE($9, avg_unit_cost_base),
+               updated_at = now()
+           WHERE id = $1 AND branch_id = $2 AND is_active = true
+           RETURNING id, name`,
+          [
+            itemId,
+            branchId,
+            d.name ?? null,
+            hasSku,
+            hasSku ? (d.sku?.trim() || null) : null,
+            d.minStockBase ?? null,
+            d.defaultPourLossPercent ?? null,
+            d.isKeg ?? null,
+            d.avgUnitCostBase ?? null,
+          ],
+        );
+        if (!res.rows[0]) return null;
+
+        if (d.syncLinkedProductName && d.name) {
+          await client.query(
+            `UPDATE menu_products mp
+             SET name = $3, short_label = $4, updated_at = now()
+             WHERE mp.branch_id = $2
+               AND mp.is_active = true
+               AND mp.product_kind = 'standard'
+               AND EXISTS (
+                 SELECT 1
+                 FROM product_presentations pp
+                 JOIN presentation_recipes pr ON pr.presentation_id = pp.id
+                 WHERE pp.menu_product_id = mp.id AND pr.inventory_item_id = $1
+               )
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM product_presentations pp
+                 JOIN presentation_recipes pr ON pr.presentation_id = pp.id
+                 WHERE pp.menu_product_id = mp.id AND pr.inventory_item_id <> $1
+               )`,
+            [itemId, branchId, d.name, d.name.slice(0, 14)],
+          );
+        }
+        return res.rows[0];
+      });
+
+      if (!updated) {
+        return reply.status(404).send({ error: "INVENTORY_ITEM_NOT_FOUND" });
+      }
+
+      branchHub.broadcast({
+        type: "INVENTORY_UPDATED",
+        branchId,
+        originDeviceId: "admin",
+        timestamp: new Date().toISOString(),
+        payload: { action: "INVENTORY_ITEM_UPDATED", itemId },
+      });
+      if (d.syncLinkedProductName) {
+        branchHub.broadcast({
+          type: "CATALOG_UPDATED",
+          branchId,
+          originDeviceId: "admin",
+          timestamp: new Date().toISOString(),
+          payload: { action: "PRODUCT_NAME_SYNCED", itemId },
+        });
+      }
+      return updated;
+    } catch (err: unknown) {
+      const pgCode =
+        typeof err === "object" && err && "code" in err ? String((err as { code?: unknown }).code) : "";
+      if (pgCode === "23505") {
+        return reply.status(409).send({
+          error: "DUPLICATE_SKU",
+          message: "Ya existe otro insumo con ese código SKU en esta sucursal.",
+        });
+      }
+      throw err;
+    }
+  });
+
+  // Admin edit of a purchase format (e.g. fix Canasta x30 -> x24 or rename)
+  app.patch(
+    "/api/v1/branches/:branchId/inventory/items/:itemId/purchase-presentations/:ppId",
+    async (request, reply) => {
+      const { branchId, itemId, ppId } = request.params as {
+        branchId: string;
+        itemId: string;
+        ppId: string;
+      };
+      if (
+        !requireValidUuid(reply, branchId, "Sucursal") ||
+        !requireValidUuid(reply, itemId, "Insumo") ||
+        !requireValidUuid(reply, ppId, "Formato de compra")
+      ) {
+        return;
+      }
+      const auth = await requireBranchRole(request, reply, branchId, ["admin"]);
+      if (!auth) return;
+
+      const parsed = purchasePresentationInputSchema.partial().safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: "INVALID_PURCHASE_PRESENTATION_PATCH" });
+      }
+
+      const d = parsed.data;
+      const res = await db.query(
+        `UPDATE purchase_presentations pp
+         SET name = COALESCE($4, pp.name),
+             factor_to_base = COALESCE($5, pp.factor_to_base),
+             last_purchase_cost = CASE WHEN $6::boolean THEN $7 ELSE pp.last_purchase_cost END,
+             is_default = COALESCE($8, pp.is_default)
+         FROM inventory_items ii
+         WHERE pp.id = $1 AND pp.inventory_item_id = $2
+           AND ii.id = pp.inventory_item_id AND ii.branch_id = $3
+         RETURNING pp.id`,
+        [
+          ppId,
+          itemId,
+          branchId,
+          d.name?.trim() ?? null,
+          d.factorToBase ?? null,
+          d.lastPurchaseCost !== undefined,
+          d.lastPurchaseCost ?? null,
+          d.isDefault ?? null,
+        ],
+      );
+      if (res.rows.length === 0) {
+        return reply.status(404).send({ error: "PURCHASE_PRESENTATION_NOT_FOUND" });
+      }
+
+      branchHub.broadcast({
+        type: "INVENTORY_UPDATED",
+        branchId,
+        originDeviceId: "admin",
+        timestamp: new Date().toISOString(),
+        payload: { itemId, purchasePresentationId: ppId },
+      });
+      return { id: ppId };
+    },
+  );
+
+  // Admin delete of an unused purchase format
+  app.delete(
+    "/api/v1/branches/:branchId/inventory/items/:itemId/purchase-presentations/:ppId",
+    async (request, reply) => {
+      const { branchId, itemId, ppId } = request.params as {
+        branchId: string;
+        itemId: string;
+        ppId: string;
+      };
+      if (
+        !requireValidUuid(reply, branchId, "Sucursal") ||
+        !requireValidUuid(reply, itemId, "Insumo") ||
+        !requireValidUuid(reply, ppId, "Formato de compra")
+      ) {
+        return;
+      }
+      const auth = await requireBranchRole(request, reply, branchId, ["admin"]);
+      if (!auth) return;
+
+      const usedInLedger = await db.query(
+        `SELECT 1 FROM inventory_ledger WHERE presentation_id = $1 LIMIT 1`,
+        [ppId],
+      );
+      if (usedInLedger.rows.length > 0) {
+        return reply.status(409).send({
+          error: "PURCHASE_PRESENTATION_IN_USE",
+          message:
+            "Este formato ya fue usado en compras del Kardex y no se puede borrar; puedes renombrarlo o cambiar su factor.",
+        });
+      }
+
+      const res = await db.query(
+        `DELETE FROM purchase_presentations pp
+         USING inventory_items ii
+         WHERE pp.id = $1 AND pp.inventory_item_id = $2
+           AND ii.id = pp.inventory_item_id AND ii.branch_id = $3
+         RETURNING pp.id`,
+        [ppId, itemId, branchId],
+      );
+      if (res.rows.length === 0) {
+        return reply.status(404).send({ error: "PURCHASE_PRESENTATION_NOT_FOUND" });
+      }
+
+      branchHub.broadcast({
+        type: "INVENTORY_UPDATED",
+        branchId,
+        originDeviceId: "admin",
+        timestamp: new Date().toISOString(),
+        payload: { itemId, deletedPurchasePresentationId: ppId },
+      });
+      return { deleted: true, id: ppId };
+    },
+  );
+
+  // Admin password-protected delete (safe soft-archive preserving historical sales & immutable Kardex!)
+  app.post("/api/v1/branches/:branchId/inventory/items/:itemId/delete", async (request, reply) => {
+    const { branchId, itemId } = request.params as { branchId: string; itemId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, itemId, "Insumo")) {
+      return;
+    }
+    const auth = await requireBranchRole(request, reply, branchId, ["admin"]);
+    if (!auth) return;
+
+    const parsed = z
+      .object({
+        adminPassword: z.string().min(1, "Ingresa tu contraseña de administrador."),
+        deleteLinkedProducts: z.boolean().default(true),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: "INVALID_DELETE_REQUEST",
+        message: parsed.error.issues[0]?.message ?? "Ingresa tu contraseña de administrador.",
+      });
+    }
+
+    const userRes = await db.query<{ password_hash: string | null }>(
+      `SELECT password_hash FROM users WHERE id = $1`,
+      [auth.userId],
+    );
+    const passwordOk = await verifySecret(
+      parsed.data.adminPassword,
+      userRes.rows[0]?.password_hash,
+    );
+    if (!passwordOk) {
+      return reply.status(401).send({
+        error: "INVALID_ADMIN_PASSWORD",
+        message: "Contraseña de administrador incorrecta.",
+      });
+    }
+
+    const result = await withTransaction(async (client) => {
+      const itemRes = await client.query<{ id: string; name: string }>(
+        `SELECT id, name FROM inventory_items WHERE id = $1 AND branch_id = $2 AND is_active = true FOR UPDATE`,
+        [itemId, branchId],
+      );
+      const item = itemRes.rows[0];
+      if (!item) return null;
+
+      let archivedProductsCount = 0;
+      if (parsed.data.deleteLinkedProducts) {
+        // Archive menu products whose presentations depend on this inventory item
+        const linkedProds = await client.query<{ id: string }>(
+          `SELECT DISTINCT mp.id
+           FROM menu_products mp
+           JOIN product_presentations pp ON pp.menu_product_id = mp.id
+           JOIN presentation_recipes pr ON pr.presentation_id = pp.id
+           WHERE mp.branch_id = $2 AND mp.is_active = true AND pr.inventory_item_id = $1`,
+          [itemId, branchId],
+        );
+        const prodIds = linkedProds.rows.map((r) => r.id);
+        archivedProductsCount = prodIds.length;
+
+        if (prodIds.length > 0) {
+          await client.query(
+            `UPDATE product_presentations
+             SET is_active = false, is_available = false, updated_at = now()
+             WHERE menu_product_id = ANY($1::uuid[]) AND branch_id = $2`,
+            [prodIds, branchId],
+          );
+          await client.query(
+            `UPDATE menu_products
+             SET is_active = false, is_available = false, updated_at = now()
+             WHERE id = ANY($1::uuid[]) AND branch_id = $2`,
+            [prodIds, branchId],
+          );
+          await client.query(
+            `UPDATE combo_templates
+             SET is_active = false
+             WHERE branch_id = $2 AND scope_type = 'product' AND target_id = ANY($1::uuid[])`,
+            [prodIds, branchId],
+          );
+        }
+      }
+
+      // Soft-archive the inventory item (preserves immutable inventory_ledger & historical KPIs)
+      await client.query(
+        `UPDATE inventory_items
+         SET is_active = false, sku = NULL, updated_at = now()
+         WHERE id = $1 AND branch_id = $2`,
+        [itemId, branchId],
+      );
+
+      return { id: itemId, name: item.name, archivedProductsCount };
+    });
+
+    if (!result) {
+      return reply.status(404).send({ error: "INVENTORY_ITEM_NOT_FOUND", message: "Insumo no encontrado." });
+    }
+
+    branchHub.broadcast({
+      type: "INVENTORY_UPDATED",
+      branchId,
+      originDeviceId: "admin",
+      timestamp: new Date().toISOString(),
+      payload: { action: "INVENTORY_ITEM_DELETED", ...result },
+    });
+    branchHub.broadcast({
+      type: "CATALOG_UPDATED",
+      branchId,
+      originDeviceId: "admin",
+      timestamp: new Date().toISOString(),
+      payload: { action: "INVENTORY_ITEM_DELETED", ...result },
+    });
+
+    return { deleted: true, ...result };
+  });
+
   // Create a composed multi-ingredient product (Cocktails like Margarita/Mojito, Special Coffees like Latte/Carajillo)
   // Supports linking existing inventory items OR creating missing ingredients inline in the same ACID transaction!
   app.post("/api/v1/branches/:branchId/recipes/composed", async (request, reply) => {
@@ -503,6 +869,13 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     try {
       await withTransaction(async (client) => {
         let categoryId = d.categoryId ?? null;
+        if (categoryId) {
+          const catOwn = await client.query(
+            `SELECT 1 FROM categories WHERE id = $1 AND branch_id = $2 AND is_active = true`,
+            [categoryId, branchId],
+          );
+          if (catOwn.rows.length === 0) throw new Error("INVALID_CATEGORY");
+        }
         if (!categoryId && d.newCategoryName) {
           // Reuse existing category with same name if present
           const existingCat = await client.query<{ id: string }>(
@@ -703,9 +1076,13 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
 
       let deltaBase = 0;
       if (d.presentationId && d.presentationUnits) {
+        // Strictly ensure the purchase presentation belongs to THIS inventory item AND THIS branch
         const presRes = await client.query<{ factor_to_base: string }>(
-          `SELECT factor_to_base::text FROM purchase_presentations WHERE id = $1`,
-          [d.presentationId],
+          `SELECT pp.factor_to_base::text
+           FROM purchase_presentations pp
+           JOIN inventory_items ii ON ii.id = pp.inventory_item_id
+           WHERE pp.id = $1 AND pp.inventory_item_id = $2 AND ii.branch_id = $3`,
+          [d.presentationId, d.inventoryItemId, branchId],
         );
         const factor = Number(presRes.rows[0]?.factor_to_base ?? "0");
         if (factor <= 0) throw new Error("PRESENTATION_NOT_FOUND");
@@ -716,6 +1093,9 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
         throw new Error("QUANTITY_REQUIRED");
       }
 
+      if (d.movementType === "purchase" && deltaBase <= 0) {
+        throw new Error("PURCHASE_QUANTITY_MUST_BE_POSITIVE");
+      }
       if (d.movementType === "waste" && deltaBase > 0) {
         deltaBase = -deltaBase;
       }
@@ -817,12 +1197,15 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
   // Strictly Admin-only password-verified physical stock count correction (creates immutable manual_adjustment ledger row)
   app.post("/api/v1/branches/:branchId/inventory/items/:itemId/reconcile", async (request, reply) => {
     const { branchId, itemId } = request.params as { branchId: string; itemId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, itemId, "Insumo")) {
+      return;
+    }
     const auth = await requireBranchRole(request, reply, branchId, ["admin"]);
     if (!auth) return;
 
     const parsed = z
       .object({
-        targetStockBase: z.number().min(0),
+        targetStockBase: boundedQtyNonNegSchema,
         reason: z.string().trim().min(3, "Escribe el motivo del ajuste (mín. 3 caracteres).").max(200),
         adminPassword: z.string().min(1, "Ingresa tu contraseña de administrador."),
       })
@@ -860,7 +1243,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
         }>(
           `SELECT name, current_stock_base::text, avg_unit_cost_base::text
            FROM inventory_items
-           WHERE id = $1 AND branch_id = $2
+           WHERE id = $1 AND branch_id = $2 AND is_active = true
            FOR UPDATE`,
           [itemId, branchId],
         );
@@ -947,13 +1330,17 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
 
   app.get("/api/v1/branches/:branchId/inventory/ledger", async (request, reply) => {
     const { branchId } = request.params as { branchId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal")) return;
     const auth = await requireBranchModulePermission(request, reply, branchId, "inventory", "edit");
     if (!auth) return;
 
     const query = request.query as { limit?: string; offset?: string; itemId?: string };
     const limit = Math.min(100, Math.max(1, Number(query.limit) || 10));
     const offset = Math.max(0, Number(query.offset) || 0);
-    const itemId = query.itemId || null;
+    const itemId = query.itemId?.trim() || null;
+    if (itemId && !isValidUuid(itemId)) {
+      return reply.status(400).send({ error: "INVALID_UUID", message: "itemId inválido." });
+    }
 
     const [res, countRes] = await Promise.all([
       db.query(
