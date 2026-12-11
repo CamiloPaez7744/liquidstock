@@ -53,12 +53,16 @@ export async function registerBootstrapRoutes(app: FastifyInstance) {
       featureFlags: Record<string, boolean> | null;
       rolePermissions: Partial<BranchRolePermissions> | null;
       operatingSchedules: OperatingScheduleSlot[] | null;
+      staffPricingMode: "catalog" | "discount_pct" | "cost";
+      staffDiscountPct: number;
       isActive: boolean;
     }>(
       `SELECT id, organization_id AS "organizationId", name, code, timezone,
               feature_flags AS "featureFlags",
               role_permissions AS "rolePermissions",
               operating_schedules AS "operatingSchedules",
+              staff_pricing_mode AS "staffPricingMode",
+              staff_discount_pct::float8 AS "staffDiscountPct",
               is_active AS "isActive"
        FROM branches WHERE id = $1`,
       [branchId],

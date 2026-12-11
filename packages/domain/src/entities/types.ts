@@ -93,7 +93,24 @@ export type InventoryMovementType =
   | "waste"
   | "manual_adjustment"
   | "transfer_in"
-  | "transfer_out";
+  | "transfer_out"
+  | "staff_consumption"
+  | "staff_consumption_reversal";
+
+export type StaffPricingMode = "catalog" | "discount_pct" | "cost";
+
+export type StaffEntryType =
+  | "consumption"
+  | "charge_adjustment"
+  | "credit_adjustment"
+  | "cash_advance"
+  | "carryover";
+
+export type StaffSettlementMode =
+  | "payroll_deduction"
+  | "direct_payment"
+  | "business_absorbed"
+  | "owner_draw";
 
 export interface BranchFeatureFlags {
   enableTables: boolean;
@@ -140,6 +157,8 @@ export interface Branch {
   featureFlags: BranchFeatureFlags;
   rolePermissions?: BranchRolePermissions;
   operatingSchedules?: OperatingScheduleSlot[];
+  staffPricingMode?: StaffPricingMode;
+  staffDiscountPct?: number;
   isActive: boolean;
 }
 

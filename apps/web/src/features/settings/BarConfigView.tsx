@@ -21,6 +21,7 @@ import {
   type ModuleAccessLevel,
   type OperatingScheduleSlot,
   type PromotionRule,
+  type StaffPricingMode,
 } from "@liquistock/domain";
 import { ApiError, apiFetch } from "../../infrastructure/api/api-client.js";
 import type { useLiquiStock } from "../../infrastructure/sync/useLiquiStock.js";
@@ -125,6 +126,14 @@ export function BarConfigView({
     null,
   );
   const currentBranchSchedules = branchSchedulesDraft ?? store.branch?.operatingSchedules ?? [];
+
+  // Tarifa de consumo del personal (Mi Cuenta)
+  const [staffPricingModeDraft, setStaffPricingModeDraft] = useState<StaffPricingMode | null>(null);
+  const [staffDiscountPctDraft, setStaffDiscountPctDraft] = useState<string | null>(null);
+  const effectiveStaffPricingMode: StaffPricingMode =
+    staffPricingModeDraft ?? store.branch?.staffPricingMode ?? "catalog";
+  const effectiveStaffDiscountPct =
+    staffDiscountPctDraft ?? String(store.branch?.staffDiscountPct ?? 0);
 
   // Nuevo cliente
   const [custName, setCustName] = useState("");
@@ -413,6 +422,100 @@ export function BarConfigView({
                     </button>
                   );
                 })}
+              </div>
+            </section>
+
+            {/* Tarifa de Consumo del Personal (Mi Cuenta) */}
+            <section className="solid-card space-y-3 rounded-2xl p-5">
+              <div>
+                <h3 className="font-display text-base font-bold">
+                  Tarifa de Consumo del Personal (Mi Cuenta)
+                </h3>
+                <p className="text-xs text-muted-foreground">
+                  Define a qué valor se cargan los consumos que meseros, cajeros y administradores
+                  registran en su cuenta personal.
+                </p>
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-3">
+                {(
+                  [
+                    {
+                      id: "catalog" as const,
+                      title: "Precio de venta (Carta)",
+                      desc: "Por defecto: cobra el mismo precio público del POS.",
+                    },
+                    {
+                      id: "discount_pct" as const,
+                      title: "Precio preferencial (%)",
+                      desc: "Aplica un porcentaje de descuento fijo sobre el precio carta.",
+                    },
+                    {
+                      id: "cost" as const,
+                      title: "Precio de costo (Compra)",
+                      desc: "Cobra el costo promedio de los insumos + parte de aliado si aplica.",
+                    },
+                  ]
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setStaffPricingModeDraft(opt.id)}
+                    className={`press-response rounded-xl border p-3 text-left ${
+                      effectiveStaffPricingMode === opt.id
+                        ? "border-primary bg-primary/15"
+                        : "border-white/10 bg-background/50 hover:border-white/25"
+                    }`}
+                  >
+                    <p className="text-xs font-bold text-foreground">{opt.title}</p>
+                    <p className="mt-1 text-[11px] text-muted-foreground">{opt.desc}</p>
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                {effectiveStaffPricingMode === "discount_pct" ? (
+                  <label className="space-y-1">
+                    <span className="block text-xs font-semibold text-muted-foreground">
+                      Porcentaje de descuento para personal (%)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={effectiveStaffDiscountPct}
+                      onChange={(e) => setStaffDiscountPctDraft(e.target.value)}
+                      className="w-36 rounded-xl border border-white/15 bg-background px-3 py-2 text-sm font-bold tabular-nums"
+                    />
+                  </label>
+                ) : (
+                  <span className="text-[11px] text-muted-foreground">
+                    Los consumos ya registrados conservan el precio histórico con el que se tomaron.
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() =>
+                    void runAction("Tarifa de consumo personal actualizada", async () => {
+                      const pct = Math.min(
+                        100,
+                        Math.max(0, Number(effectiveStaffDiscountPct || "0")),
+                      );
+                      await apiFetch(`/api/v1/branches/${branchId}/settings`, {
+                        method: "PATCH",
+                        body: JSON.stringify({
+                          staffPricingMode: effectiveStaffPricingMode,
+                          staffDiscountPct:
+                            effectiveStaffPricingMode === "discount_pct" ? pct : 0,
+                        }),
+                      });
+                      setStaffPricingModeDraft(null);
+                      setStaffDiscountPctDraft(null);
+                    })
+                  }
+                  className="press-response min-h-10 rounded-xl bg-primary px-4 text-xs font-bold text-primary-foreground disabled:opacity-50"
+                >
+                  Guardar tarifa
+                </button>
               </div>
             </section>
 

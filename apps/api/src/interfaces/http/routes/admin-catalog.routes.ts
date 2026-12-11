@@ -74,6 +74,8 @@ const settingsSchema = z.object({
   hideOutOfStockInPos: z.boolean().optional(),
   autoHideClosedAllies: z.boolean().optional(),
   allowCloseShiftWithOpenTables: z.boolean().optional(),
+  staffPricingMode: z.enum(["catalog", "discount_pct", "cost"]).optional(),
+  staffDiscountPct: z.number().finite().min(0).max(100).optional(),
 });
 
 const productCreateSchema = z.object({
@@ -687,12 +689,17 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       }
     }
 
+    const { staffPricingMode, staffDiscountPct, ...flagPatch } = parsed.data;
     const res = await db.query(
       `UPDATE branches
-       SET feature_flags = COALESCE(feature_flags, '{}'::jsonb) || $2::jsonb
+       SET feature_flags = COALESCE(feature_flags, '{}'::jsonb) || $2::jsonb,
+           staff_pricing_mode = COALESCE($3, staff_pricing_mode),
+           staff_discount_pct = COALESCE($4, staff_discount_pct)
        WHERE id = $1
-       RETURNING feature_flags AS "featureFlags"`,
-      [branchId, JSON.stringify(parsed.data)],
+       RETURNING feature_flags AS "featureFlags",
+                 staff_pricing_mode AS "staffPricingMode",
+                 staff_discount_pct::float8 AS "staffDiscountPct"`,
+      [branchId, JSON.stringify(flagPatch), staffPricingMode ?? null, staffDiscountPct ?? null],
     );
     if (!res.rows[0]) return reply.status(404).send({ error: "BRANCH_NOT_FOUND" });
 

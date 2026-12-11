@@ -976,7 +976,7 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
         const saleDeltas = await client.query<{ inventory_item_id: string; net_delta: string }>(
           `SELECT inventory_item_id, COALESCE(SUM(quantity_delta_base), 0)::text AS net_delta
            FROM inventory_ledger
-           WHERE branch_id = $1 AND movement_type IN ('sale', 'sale_void_reversal')
+           WHERE branch_id = $1 AND movement_type IN ('sale', 'sale_void_reversal', 'staff_consumption', 'staff_consumption_reversal')
            GROUP BY inventory_item_id`,
           [branchId],
         );
@@ -1007,6 +1007,8 @@ export async function registerAuthAndUsersRoutes(app: FastifyInstance) {
         [branchId],
       );
       await client.query(`DELETE FROM ally_settlement_entries WHERE branch_id = $1`, [branchId]);
+      await client.query(`DELETE FROM staff_account_entries WHERE branch_id = $1`, [branchId]);
+      await client.query(`DELETE FROM staff_settlements WHERE branch_id = $1`, [branchId]);
       await client.query(`DELETE FROM customer_credit_ledger WHERE branch_id = $1`, [branchId]);
       await client.query(`DELETE FROM payments WHERE branch_id = $1`, [branchId]);
       const deletedOrders = await client.query(`DELETE FROM order_items WHERE branch_id = $1`, [branchId]);
