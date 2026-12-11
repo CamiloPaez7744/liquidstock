@@ -13,6 +13,14 @@ import {
 } from "../../../infrastructure/auth/auth-guard.js";
 import { type DbClient, db, withTransaction } from "../../../infrastructure/db/pool.js";
 import {
+  computeFinanceAnalytics,
+  resolveFinanceWindows,
+} from "../../../infrastructure/db/finance-analytics.js";
+import {
+  ensureDefaultFinanceCategories,
+  resolveFinanceCategory,
+} from "../../../infrastructure/db/finance-categories.js";
+import {
   ensureBranchVaultAccount,
   getBranchOpenShiftStatus,
 } from "../../../infrastructure/db/treasury.js";
@@ -1280,17 +1288,24 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
   app.post("/api/v1/branches/:branchId/cash-expenses", async (request, reply) => {
     const { branchId } = request.params as { branchId: string };
     if (!requireValidUuid(reply, branchId, "Sucursal")) return;
-    const auth = await requireBranchModulePermission(request, reply, branchId, "cash", "edit");
+    const auth = await requireBranchAnyModulePermission(request, reply, branchId, [
+      { moduleId: "cash", requiredLevel: "edit" },
+      { moduleId: "finance", requiredLevel: "edit" },
+    ]);
     if (!auth) return;
 
     const parsed = z
       .object({
         paymentMethodId: z.string().uuid(),
-        category: z
-          .enum(["servicios", "insumos", "nomina", "mantenimiento", "transporte", "otro"])
-          .default("otro"),
+        financeCategoryId: z.string().uuid().optional().nullable(),
+        category: z.string().trim().min(1).max(60).default("otro"),
         description: z.string().min(2).max(200),
         amount: boundedMoneyPositiveSchema,
+        entryDate: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .nullable(),
       })
       .safeParse(request.body);
     if (!parsed.success) {
@@ -1305,25 +1320,56 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "INVALID_PAYMENT_METHOD", message: "Medio de pago no encontrado." });
     }
 
-    const openShiftRes = await db.query<{ id: string }>(
-      `SELECT id FROM cash_shifts WHERE branch_id = $1 AND status = 'open' LIMIT 1`,
-      [branchId],
-    );
-    const shiftId = openShiftRes.rows[0]?.id ?? null;
+    let resolvedCat: { id: string | null; legacyCode: string };
+    try {
+      resolvedCat = await resolveFinanceCategory({
+        branchId,
+        direction: "expense",
+        financeCategoryId: parsed.data.financeCategoryId,
+        legacyCategory: parsed.data.category,
+      });
+    } catch {
+      return reply.status(400).send({
+        error: "INVALID_FINANCE_CATEGORY",
+        message: "La categoría de egreso seleccionada no es válida para esta sucursal.",
+      });
+    }
+
+    const timeZone = await getBranchTimezone(branchId);
+    const todayIso = getLocalDateParts(new Date(), timeZone).isoDate;
+    const isBackdated = Boolean(parsed.data.entryDate && parsed.data.entryDate !== todayIso);
+
+    let shiftId: string | null = null;
+    let createdAtIso: string | null = null;
+    if (isBackdated && parsed.data.entryDate) {
+      const [yy, mm, dd] = parsed.data.entryDate.split("-").map(Number);
+      createdAtIso = zonedWallClockToUtc(yy!, mm!, dd!, 12, 0, 0, 0, timeZone).toISOString();
+    } else {
+      const openShiftRes = await db.query<{ id: string }>(
+        `SELECT id FROM cash_shifts WHERE branch_id = $1 AND status = 'open' LIMIT 1`,
+        [branchId],
+      );
+      shiftId = openShiftRes.rows[0]?.id ?? null;
+    }
 
     const id = generateUuidV7();
     await db.query(
-      `INSERT INTO cash_expenses (id, branch_id, cash_shift_id, payment_method_id, category, description, amount, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      `INSERT INTO cash_expenses (
+         id, branch_id, cash_shift_id, payment_method_id, category, finance_category_id,
+         description, amount, created_by, created_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10::timestamptz, now()))`,
       [
         id,
         branchId,
         shiftId,
         parsed.data.paymentMethodId,
-        parsed.data.category,
+        resolvedCat.legacyCode,
+        resolvedCat.id,
         parsed.data.description.trim(),
         parsed.data.amount,
         auth.userId,
+        createdAtIso,
       ],
     );
 
@@ -1335,7 +1381,7 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       payload: { action: "EXPENSE_RECORDED", expenseId: id },
     });
 
-    return reply.status(201).send({ id });
+    return reply.status(201).send({ id, financeCategoryId: resolvedCat.id });
   });
 
   app.delete("/api/v1/branches/:branchId/cash-expenses/:expenseId", async (request, reply) => {
@@ -1413,17 +1459,24 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
   app.post("/api/v1/branches/:branchId/cash-extras", async (request, reply) => {
     const { branchId } = request.params as { branchId: string };
     if (!requireValidUuid(reply, branchId, "Sucursal")) return;
-    const auth = await requireBranchModulePermission(request, reply, branchId, "cash", "edit");
+    const auth = await requireBranchAnyModulePermission(request, reply, branchId, [
+      { moduleId: "cash", requiredLevel: "edit" },
+      { moduleId: "finance", requiredLevel: "edit" },
+    ]);
     if (!auth) return;
 
     const parsed = z
       .object({
         paymentMethodId: z.string().uuid(),
-        category: z
-          .enum(["cover", "danos", "propina", "alquiler", "ajuste", "otro"])
-          .default("otro"),
+        financeCategoryId: z.string().uuid().optional().nullable(),
+        category: z.string().trim().min(1).max(60).default("otro"),
         description: z.string().min(2).max(200),
         amount: boundedMoneyPositiveSchema,
+        entryDate: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .nullable(),
       })
       .safeParse(request.body);
     if (!parsed.success) {
@@ -1438,25 +1491,56 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "INVALID_PAYMENT_METHOD", message: "Medio de pago no encontrado." });
     }
 
-    const openShiftRes = await db.query<{ id: string }>(
-      `SELECT id FROM cash_shifts WHERE branch_id = $1 AND status = 'open' LIMIT 1`,
-      [branchId],
-    );
-    const shiftId = openShiftRes.rows[0]?.id ?? null;
+    let resolvedCat: { id: string | null; legacyCode: string };
+    try {
+      resolvedCat = await resolveFinanceCategory({
+        branchId,
+        direction: "income",
+        financeCategoryId: parsed.data.financeCategoryId,
+        legacyCategory: parsed.data.category,
+      });
+    } catch {
+      return reply.status(400).send({
+        error: "INVALID_FINANCE_CATEGORY",
+        message: "La categoría de ingreso seleccionada no es válida para esta sucursal.",
+      });
+    }
+
+    const timeZone = await getBranchTimezone(branchId);
+    const todayIso = getLocalDateParts(new Date(), timeZone).isoDate;
+    const isBackdated = Boolean(parsed.data.entryDate && parsed.data.entryDate !== todayIso);
+
+    let shiftId: string | null = null;
+    let createdAtIso: string | null = null;
+    if (isBackdated && parsed.data.entryDate) {
+      const [yy, mm, dd] = parsed.data.entryDate.split("-").map(Number);
+      createdAtIso = zonedWallClockToUtc(yy!, mm!, dd!, 12, 0, 0, 0, timeZone).toISOString();
+    } else {
+      const openShiftRes = await db.query<{ id: string }>(
+        `SELECT id FROM cash_shifts WHERE branch_id = $1 AND status = 'open' LIMIT 1`,
+        [branchId],
+      );
+      shiftId = openShiftRes.rows[0]?.id ?? null;
+    }
 
     const id = generateUuidV7();
     await db.query(
-      `INSERT INTO cash_extras (id, branch_id, cash_shift_id, payment_method_id, category, description, amount, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      `INSERT INTO cash_extras (
+         id, branch_id, cash_shift_id, payment_method_id, category, finance_category_id,
+         description, amount, created_by, created_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10::timestamptz, now()))`,
       [
         id,
         branchId,
         shiftId,
         parsed.data.paymentMethodId,
-        parsed.data.category,
+        resolvedCat.legacyCode,
+        resolvedCat.id,
         parsed.data.description.trim(),
         parsed.data.amount,
         auth.userId,
+        createdAtIso,
       ],
     );
 
@@ -1468,7 +1552,7 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       payload: { action: "EXTRA_INCOME_RECORDED", extraId: id },
     });
 
-    return reply.status(201).send({ id });
+    return reply.status(201).send({ id, financeCategoryId: resolvedCat.id });
   });
 
   app.delete("/api/v1/branches/:branchId/cash-extras/:extraId", async (request, reply) => {
@@ -1515,9 +1599,8 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
     const parsed = z
       .object({
         paymentMethodId: z.string().uuid().optional(),
-        category: z
-          .enum(["servicios", "insumos", "nomina", "mantenimiento", "transporte", "otro"])
-          .optional(),
+        financeCategoryId: z.string().uuid().optional().nullable(),
+        category: z.string().trim().min(1).max(60).optional(),
         description: z.string().trim().min(2).max(200).optional(),
         amount: boundedMoneyPositiveSchema.optional(),
       })
@@ -1543,14 +1626,43 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       });
     }
 
+    let nextFinCatId: string | null = null;
+    let nextLegacyCat: string | null = d.category ?? null;
+    if (d.financeCategoryId !== undefined || d.category !== undefined) {
+      try {
+        const resolved = await resolveFinanceCategory({
+          branchId,
+          direction: "expense",
+          financeCategoryId: d.financeCategoryId,
+          legacyCategory: d.category,
+        });
+        nextFinCatId = resolved.id;
+        nextLegacyCat = resolved.legacyCode;
+      } catch {
+        return reply.status(400).send({
+          error: "INVALID_FINANCE_CATEGORY",
+          message: "La categoría de egreso no pertenece a esta sucursal.",
+        });
+      }
+    }
+
     await db.query(
       `UPDATE cash_expenses
        SET payment_method_id = COALESCE($3::uuid, payment_method_id),
            category = COALESCE($4, category),
-           description = COALESCE($5, description),
-           amount = COALESCE($6, amount)
+           finance_category_id = COALESCE($5::uuid, finance_category_id),
+           description = COALESCE($6, description),
+           amount = COALESCE($7, amount)
        WHERE id = $1 AND branch_id = $2`,
-      [expenseId, branchId, d.paymentMethodId ?? null, d.category ?? null, d.description ?? null, d.amount ?? null],
+      [
+        expenseId,
+        branchId,
+        d.paymentMethodId ?? null,
+        nextLegacyCat,
+        nextFinCatId,
+        d.description ?? null,
+        d.amount ?? null,
+      ],
     );
 
     branchHub.broadcast({
@@ -1576,7 +1688,8 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
     const parsed = z
       .object({
         paymentMethodId: z.string().uuid().optional(),
-        category: z.enum(["cover", "danos", "propina", "alquiler", "ajuste", "otro"]).optional(),
+        financeCategoryId: z.string().uuid().optional().nullable(),
+        category: z.string().trim().min(1).max(60).optional(),
         description: z.string().trim().min(2).max(200).optional(),
         amount: boundedMoneyPositiveSchema.optional(),
       })
@@ -1602,14 +1715,43 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       });
     }
 
+    let nextFinCatId: string | null = null;
+    let nextLegacyCat: string | null = d.category ?? null;
+    if (d.financeCategoryId !== undefined || d.category !== undefined) {
+      try {
+        const resolved = await resolveFinanceCategory({
+          branchId,
+          direction: "income",
+          financeCategoryId: d.financeCategoryId,
+          legacyCategory: d.category,
+        });
+        nextFinCatId = resolved.id;
+        nextLegacyCat = resolved.legacyCode;
+      } catch {
+        return reply.status(400).send({
+          error: "INVALID_FINANCE_CATEGORY",
+          message: "La categoría de ingreso no pertenece a esta sucursal.",
+        });
+      }
+    }
+
     await db.query(
       `UPDATE cash_extras
        SET payment_method_id = COALESCE($3::uuid, payment_method_id),
            category = COALESCE($4, category),
-           description = COALESCE($5, description),
-           amount = COALESCE($6, amount)
+           finance_category_id = COALESCE($5::uuid, finance_category_id),
+           description = COALESCE($6, description),
+           amount = COALESCE($7, amount)
        WHERE id = $1 AND branch_id = $2`,
-      [extraId, branchId, d.paymentMethodId ?? null, d.category ?? null, d.description ?? null, d.amount ?? null],
+      [
+        extraId,
+        branchId,
+        d.paymentMethodId ?? null,
+        nextLegacyCat,
+        nextFinCatId,
+        d.description ?? null,
+        d.amount ?? null,
+      ],
     );
 
     branchHub.broadcast({
@@ -1806,60 +1948,51 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
     if (!auth) return;
 
     await ensureBranchVaultAccount(branchId);
+    await ensureDefaultFinanceCategories(branchId);
 
-    const query = request.query as { period?: string; date?: string; accountId?: string };
+    const query = request.query as {
+      period?: string;
+      date?: string;
+      startDate?: string;
+      endDate?: string;
+      compare?: string;
+      compareStartDate?: string;
+      compareEndDate?: string;
+      accountId?: string;
+      direction?: string;
+      categoryId?: string;
+      subcategoryId?: string;
+      search?: string;
+    };
     const timeZone = await getBranchTimezone(branchId);
-    const now = new Date();
-    const nowParts = getLocalDateParts(now, timeZone);
-    const todayIso = nowParts.isoDate;
+    const windows = resolveFinanceWindows({
+      period: query.period,
+      date: query.date,
+      startDate: query.startDate,
+      endDate: query.endDate,
+      compare: query.compare,
+      compareStartDate: query.compareStartDate,
+      compareEndDate: query.compareEndDate,
+      timeZone,
+    });
+    const { effectivePeriod, selectedDate, current: currentWin, comparison: comparisonWin } = windows;
+    const periodLabel = currentWin.label;
+    const startIso = currentWin.startAt.toISOString();
+    const endIso = currentWin.endAt.toISOString();
 
-    let startAt: Date;
-    let endAt: Date = zonedWallClockToUtc(nowParts.year, nowParts.month, nowParts.day, 23, 59, 59, 999, timeZone);
-    let effectivePeriod: "daily" | "weekly" | "monthly" | "all" | "date" = "daily";
-    let periodLabel = `Hoy (${todayIso})`;
-    let selectedDate: string | null = todayIso;
-
-    if (query.date && /^\d{4}-\d{2}-\d{2}$/.test(query.date)) {
-      const [yy, mm, dd] = query.date.split("-").map(Number);
-      startAt = zonedWallClockToUtc(yy!, mm!, dd!, 0, 0, 0, 0, timeZone);
-      endAt = zonedWallClockToUtc(yy!, mm!, dd!, 23, 59, 59, 999, timeZone);
-      effectivePeriod = "date";
-      selectedDate = query.date;
-      periodLabel = query.date === todayIso ? `Hoy (${query.date})` : `Día ${query.date}`;
-    } else if (query.period === "weekly") {
-      const startDay = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day - 6));
-      startAt = zonedWallClockToUtc(
-        startDay.getUTCFullYear(),
-        startDay.getUTCMonth() + 1,
-        startDay.getUTCDate(),
-        0,
-        0,
-        0,
-        0,
-        timeZone,
-      );
-      effectivePeriod = "weekly";
-      periodLabel = "Últimos 7 días";
-      selectedDate = null;
-    } else if (query.period === "monthly") {
-      startAt = zonedWallClockToUtc(nowParts.year, nowParts.month, 1, 0, 0, 0, 0, timeZone);
-      effectivePeriod = "monthly";
-      periodLabel = "Este mes";
-      selectedDate = null;
-    } else if (query.period === "all") {
-      startAt = new Date(Date.UTC(2000, 0, 1, 0, 0, 0, 0));
-      effectivePeriod = "all";
-      periodLabel = "Histórico total";
-      selectedDate = null;
-    } else {
-      startAt = zonedWallClockToUtc(nowParts.year, nowParts.month, nowParts.day, 0, 0, 0, 0, timeZone);
-      effectivePeriod = "daily";
-      periodLabel = `Hoy (${todayIso})`;
-      selectedDate = todayIso;
-    }
-
-    const startIso = startAt.toISOString();
-    const endIso = endAt.toISOString();
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const safeAccountId = query.accountId && uuidRe.test(query.accountId) ? query.accountId : null;
+    const safeCategoryId =
+      query.categoryId === "__pos_sales__" || (query.categoryId && uuidRe.test(query.categoryId))
+        ? query.categoryId
+        : null;
+    const safeSubcategoryId =
+      query.subcategoryId && uuidRe.test(query.subcategoryId) ? query.subcategoryId : null;
+    const directionFilter: "all" | "in" | "out" | "transfer" =
+      query.direction === "in" || query.direction === "out" || query.direction === "transfer"
+        ? query.direction
+        : "all";
+    const safeSearch = query.search?.trim() ? query.search.trim().slice(0, 100) : null;
 
     const [
       accountsRes,
@@ -1878,6 +2011,10 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       payablesSummaryRes,
       debtsSummaryRes,
       alliesPendingRes,
+      staffPendingRes,
+      staffPeriodSettlementsRes,
+      ownerDrawsByUserRes,
+      analytics,
     ] = await Promise.all([
       db.query<{
         id: string;
@@ -1966,19 +2103,34 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         paymentMethodId: string;
         paymentMethodName: string;
         category: string;
+        financeCategoryId: string | null;
+        parentCategoryId: string | null;
+        parentCategoryName: string | null;
+        categoryName: string | null;
+        categoryColor: string | null;
         description: string;
         amount: number;
+        referenceType: string | null;
         createdAt: string;
         userName: string;
       }>(
         `SELECT cx.id, cx.payment_method_id AS "paymentMethodId", pm.name AS "paymentMethodName",
-                cx.category, cx.description, cx.amount::float8 AS amount,
+                cx.category,
+                cx.finance_category_id AS "financeCategoryId",
+                COALESCE(fcp.id, fc.id) AS "parentCategoryId",
+                COALESCE(fcp.name, fc.name) AS "parentCategoryName",
+                fc.name AS "categoryName",
+                COALESCE(fc.color_token, fcp.color_token) AS "categoryColor",
+                cx.description, cx.amount::float8 AS amount,
+                cx.reference_type AS "referenceType",
                 cx.created_at AS "createdAt", u.full_name AS "userName"
          FROM cash_extras cx
          JOIN payment_methods pm ON pm.id = cx.payment_method_id
          JOIN users u ON u.id = cx.created_by
+         LEFT JOIN finance_categories fc ON fc.id = cx.finance_category_id
+         LEFT JOIN finance_categories fcp ON fcp.id = fc.parent_id
          WHERE cx.branch_id = $1 AND cx.created_at >= $2::timestamptz AND cx.created_at <= $3::timestamptz
-         ORDER BY cx.created_at DESC LIMIT 300`,
+         ORDER BY cx.created_at DESC LIMIT 500`,
         [branchId, startIso, endIso],
       ),
       db.query<{
@@ -1986,6 +2138,11 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         paymentMethodId: string;
         paymentMethodName: string;
         category: string;
+        financeCategoryId: string | null;
+        parentCategoryId: string | null;
+        parentCategoryName: string | null;
+        categoryName: string | null;
+        categoryColor: string | null;
         description: string;
         amount: number;
         referenceType: string | null;
@@ -1993,14 +2150,22 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         userName: string;
       }>(
         `SELECT ce.id, ce.payment_method_id AS "paymentMethodId", pm.name AS "paymentMethodName",
-                ce.category, ce.description, ce.amount::float8 AS amount,
+                ce.category,
+                ce.finance_category_id AS "financeCategoryId",
+                COALESCE(fcp.id, fc.id) AS "parentCategoryId",
+                COALESCE(fcp.name, fc.name) AS "parentCategoryName",
+                fc.name AS "categoryName",
+                COALESCE(fc.color_token, fcp.color_token) AS "categoryColor",
+                ce.description, ce.amount::float8 AS amount,
                 ce.reference_type AS "referenceType",
                 ce.created_at AS "createdAt", u.full_name AS "userName"
          FROM cash_expenses ce
          JOIN payment_methods pm ON pm.id = ce.payment_method_id
          JOIN users u ON u.id = ce.created_by
+         LEFT JOIN finance_categories fc ON fc.id = ce.finance_category_id
+         LEFT JOIN finance_categories fcp ON fcp.id = fc.parent_id
          WHERE ce.branch_id = $1 AND ce.created_at >= $2::timestamptz AND ce.created_at <= $3::timestamptz
-         ORDER BY ce.created_at DESC LIMIT 300`,
+         ORDER BY ce.created_at DESC LIMIT 500`,
         [branchId, startIso, endIso],
       ),
       db.query<{
@@ -2057,6 +2222,52 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
          FROM ally_settlement_entries WHERE branch_id = $1 AND status = 'pending'`,
         [branchId],
       ),
+      db.query<{ pending_balance: string; pending_users: string }>(
+        `SELECT COALESCE(SUM(amount), 0)::text AS pending_balance,
+                COUNT(DISTINCT user_id)::text AS pending_users
+         FROM staff_account_entries
+         WHERE branch_id = $1 AND status = 'pending'`,
+        [branchId],
+      ),
+      db.query<{
+        absorbed_value: string;
+        absorbed_cost: string;
+        owner_draw_value: string;
+        owner_draw_cost: string;
+      }>(
+        `SELECT
+           COALESCE(SUM(settled_entries_total) FILTER (WHERE settlement_mode = 'business_absorbed'), 0)::text AS absorbed_value,
+           COALESCE(SUM(cost_total_snap) FILTER (WHERE settlement_mode = 'business_absorbed'), 0)::text AS absorbed_cost,
+           COALESCE(SUM(settled_entries_total) FILTER (WHERE settlement_mode = 'owner_draw'), 0)::text AS owner_draw_value,
+           COALESCE(SUM(cost_total_snap) FILTER (WHERE settlement_mode = 'owner_draw'), 0)::text AS owner_draw_cost
+         FROM staff_settlements
+         WHERE branch_id = $1 AND created_at >= $2::timestamptz AND created_at <= $3::timestamptz`,
+        [branchId, startIso, endIso],
+      ),
+      db.query<{ userId: string; fullName: string; totalValue: number; totalCost: number }>(
+        `SELECT s.user_id AS "userId", u.full_name AS "fullName",
+                COALESCE(SUM(s.settled_entries_total), 0)::float8 AS "totalValue",
+                COALESCE(SUM(s.cost_total_snap), 0)::float8 AS "totalCost"
+         FROM staff_settlements s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.branch_id = $1 AND s.settlement_mode = 'owner_draw'
+           AND s.created_at >= $2::timestamptz AND s.created_at <= $3::timestamptz
+         GROUP BY s.user_id, u.full_name
+         ORDER BY "totalValue" DESC`,
+        [branchId, startIso, endIso],
+      ),
+      computeFinanceAnalytics({
+        branchId,
+        timeZone,
+        effectivePeriod,
+        current: currentWin,
+        comparison: comparisonWin,
+        accountId: safeAccountId,
+        directionFilter,
+        categoryId: safeCategoryId,
+        subcategoryId: safeSubcategoryId,
+        search: safeSearch,
+      }),
     ]);
 
     const toMap = (rows: Array<{ pm_id: string; total: string }>) =>
@@ -2093,6 +2304,12 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       toPaymentMethodId?: string | null;
       toPaymentMethodName?: string | null;
       category: string | null;
+      financeCategoryId?: string | null;
+      parentCategoryId?: string | null;
+      parentCategoryName?: string | null;
+      categoryName?: string | null;
+      categoryColor?: string | null;
+      categoryPath?: string | null;
       referenceType?: string | null;
       description: string;
       userName: string;
@@ -2113,6 +2330,14 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         paymentMethodId: p.paymentMethodId,
         paymentMethodName: p.paymentMethodName,
         category: p.paymentPurpose === "credit_repayment" ? "abono" : "venta",
+        parentCategoryId: "__pos_sales__",
+        parentCategoryName: "Ventas POS y Cartera",
+        categoryName: p.paymentPurpose === "credit_repayment" ? "Abonos de Cartera" : "Ventas POS",
+        categoryColor: "emerald",
+        categoryPath:
+          p.paymentPurpose === "credit_repayment"
+            ? "Ventas POS y Cartera / Abonos"
+            : "Ventas POS y Cartera / Ventas",
         description:
           p.paymentPurpose === "credit_repayment"
             ? `Abono cartera · ${p.customerName ?? "Cliente"}`
@@ -2122,6 +2347,10 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       });
     }
     for (const x of periodExtrasRes.rows) {
+      const catPath =
+        x.parentCategoryName && x.categoryName && x.parentCategoryName !== x.categoryName
+          ? `${x.parentCategoryName} / ${x.categoryName}`
+          : (x.categoryName ?? x.parentCategoryName ?? null);
       entries.push({
         id: x.id,
         entryType: "extra_income",
@@ -2131,12 +2360,23 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         paymentMethodId: x.paymentMethodId,
         paymentMethodName: x.paymentMethodName,
         category: x.category,
+        financeCategoryId: x.financeCategoryId,
+        parentCategoryId: x.parentCategoryId,
+        parentCategoryName: x.parentCategoryName,
+        categoryName: x.categoryName,
+        categoryColor: x.categoryColor,
+        categoryPath: catPath,
+        referenceType: x.referenceType,
         description: x.description,
         userName: x.userName,
         createdAt: x.createdAt,
       });
     }
     for (const e of periodExpensesRes.rows) {
+      const catPath =
+        e.parentCategoryName && e.categoryName && e.parentCategoryName !== e.categoryName
+          ? `${e.parentCategoryName} / ${e.categoryName}`
+          : (e.categoryName ?? e.parentCategoryName ?? null);
       entries.push({
         id: e.id,
         entryType: "expense",
@@ -2146,6 +2386,12 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         paymentMethodId: e.paymentMethodId,
         paymentMethodName: e.paymentMethodName,
         category: e.category,
+        financeCategoryId: e.financeCategoryId,
+        parentCategoryId: e.parentCategoryId,
+        parentCategoryName: e.parentCategoryName,
+        categoryName: e.categoryName,
+        categoryColor: e.categoryColor,
+        categoryPath: catPath,
         referenceType: e.referenceType,
         description: e.description,
         userName: e.userName,
@@ -2164,6 +2410,7 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         toPaymentMethodId: t.toPaymentMethodId,
         toPaymentMethodName: t.toAccountName,
         category: "traslado",
+        categoryPath: "Traslado Interno",
         description: t.notes || `${t.fromAccountName} → ${t.toAccountName}`,
         userName: t.userName,
         createdAt: t.createdAt,
@@ -2171,11 +2418,33 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
     }
 
     entries.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-    const filteredEntries = query.accountId
-      ? entries.filter(
-          (e) => e.paymentMethodId === query.accountId || e.toPaymentMethodId === query.accountId,
-        )
-      : entries;
+    const searchLower = safeSearch?.toLowerCase() ?? null;
+    const filteredEntries = entries.filter((e) => {
+      if (
+        safeAccountId &&
+        e.paymentMethodId !== safeAccountId &&
+        e.toPaymentMethodId !== safeAccountId
+      ) {
+        return false;
+      }
+      if (directionFilter !== "all" && e.direction !== directionFilter) {
+        return false;
+      }
+      if (safeSubcategoryId) {
+        if (e.financeCategoryId !== safeSubcategoryId) return false;
+      } else if (safeCategoryId) {
+        if (safeCategoryId === "__pos_sales__") {
+          if (e.parentCategoryId !== "__pos_sales__") return false;
+        } else if (e.parentCategoryId !== safeCategoryId && e.financeCategoryId !== safeCategoryId) {
+          return false;
+        }
+      }
+      if (searchLower) {
+        const hay = `${e.description} ${e.categoryPath ?? ""} ${e.paymentMethodName} ${e.userName}`.toLowerCase();
+        if (!hay.includes(searchLower)) return false;
+      }
+      return true;
+    });
 
     return {
       period: effectivePeriod,
@@ -2202,6 +2471,16 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         openSuppliersCount: Number(payablesSummaryRes.rows[0]?.open_count ?? "0"),
         payablesToAllies: Number(alliesPendingRes.rows[0]?.pending_allies ?? "0"),
       },
+      staffSummary: {
+        pendingBalance: Number(staffPendingRes.rows[0]?.pending_balance ?? "0"),
+        pendingUsersCount: Number(staffPendingRes.rows[0]?.pending_users ?? "0"),
+        periodBusinessAbsorbedValue: Number(staffPeriodSettlementsRes.rows[0]?.absorbed_value ?? "0"),
+        periodBusinessAbsorbedCost: Number(staffPeriodSettlementsRes.rows[0]?.absorbed_cost ?? "0"),
+        periodOwnerDrawValue: Number(staffPeriodSettlementsRes.rows[0]?.owner_draw_value ?? "0"),
+        periodOwnerDrawCost: Number(staffPeriodSettlementsRes.rows[0]?.owner_draw_cost ?? "0"),
+        ownerDrawsByAdmin: ownerDrawsByUserRes.rows,
+      },
+      analytics,
       entries: filteredEntries,
     };
   });

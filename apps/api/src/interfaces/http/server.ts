@@ -24,8 +24,10 @@ import { registerAdminCatalogRoutes } from "./routes/admin-catalog.routes.js";
 import { registerAuthAndUsersRoutes } from "./routes/auth-users.routes.js";
 import { registerBootstrapRoutes } from "./routes/bootstrap.routes.js";
 import { registerInventoryRoutes } from "./routes/inventory.routes.js";
+import { registerFinanceCategoriesRoutes } from "./routes/finance-categories.routes.js";
 import { registerPhase3OperationsRoutes } from "./routes/phase3-operations.routes.js";
 import { registerShiftsAndKpisRoutes } from "./routes/shifts-kpis.routes.js";
+import { registerStaffAccountsRoutes } from "./routes/staff-accounts.routes.js";
 import { isValidUuid } from "./validation.js";
 
 const syncBatchSchema = z.object({
@@ -506,6 +508,8 @@ export async function buildServer() {
   await registerInventoryRoutes(app);
   await registerShiftsAndKpisRoutes(app);
   await registerPhase3OperationsRoutes(app);
+  await registerStaffAccountsRoutes(app);
+  await registerFinanceCategoriesRoutes(app);
 
   return app;
 }

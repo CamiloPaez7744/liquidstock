@@ -25,6 +25,7 @@ import type { useLiquiStock } from "../../infrastructure/sync/useLiquiStock.js";
 import { useFeedback } from "../../shared/components/FeedbackProvider.js";
 import { formatCOP } from "../../shared/lib/format.js";
 import { haptics } from "../../shared/lib/haptics.js";
+import type { FinanceCategoriesResponse } from "../finance/finance.types.js";
 
 type StoreType = ReturnType<typeof useLiquiStock>;
 type CashTab = "shift" | "accounts" | "history";
@@ -156,12 +157,16 @@ export function CashShiftView({
   canEdit = true,
   canEditFinance = false,
   isAdmin = false,
+  onOpenMyAccount,
+  onOpenTeamPayroll,
 }: {
   store: StoreType;
   branchId: string;
   canEdit?: boolean;
   canEditFinance?: boolean;
   isAdmin?: boolean;
+  onOpenMyAccount?: () => void;
+  onOpenTeamPayroll?: () => void;
 }) {
   const { toast } = useFeedback();
   const [tab, setTab] = useState<CashTab>("shift");
@@ -187,9 +192,12 @@ export function CashShiftView({
   // Registro rápido de gasto / ingreso adicional del turno
   const [quickForm, setQuickForm] = useState<"none" | "expense" | "extra">("none");
   const [quickCategory, setQuickCategory] = useState("servicios");
+  const [quickParentCatId, setQuickParentCatId] = useState("");
+  const [quickSubCatId, setQuickSubCatId] = useState("");
   const [quickMethodId, setQuickMethodId] = useState("");
   const [quickDesc, setQuickDesc] = useState("");
   const [quickAmount, setQuickAmount] = useState("");
+  const [finCategories, setFinCategories] = useState<FinanceCategoriesResponse | null>(null);
 
   // Cartera Dual (Nos deben + Debemos Proveedores + Aliados)
   const [repayCustomerId, setRepayCustomerId] = useState<string | null>(null);
@@ -224,10 +232,14 @@ export function CashShiftView({
 
   const loadShift = useCallback(async () => {
     try {
-      const res = await apiFetch<CurrentShiftResponse>(
-        `/api/v1/branches/${branchId}/shifts/current`,
-      );
+      const [res, catRes] = await Promise.all([
+        apiFetch<CurrentShiftResponse>(`/api/v1/branches/${branchId}/shifts/current`),
+        apiFetch<FinanceCategoriesResponse>(`/api/v1/branches/${branchId}/finance/categories`).catch(
+          () => null,
+        ),
+      ]);
       setShiftState(res);
+      if (catRes) setFinCategories(catRes);
       if (res.activeShift) {
         setDeclaredCash((prev) =>
           prev === "" ? String(Math.round(res.activeShift!.report.expectedPhysicalCash)) : prev,
@@ -379,6 +391,7 @@ export function CashShiftView({
         body: JSON.stringify({
           paymentMethodId: pmId,
           category: quickCategory,
+          financeCategoryId: quickSubCatId || quickParentCatId || null,
           description: quickDesc.trim(),
           amount: amt,
         }),
@@ -817,6 +830,9 @@ export function CashShiftView({
                           haptics.tap();
                           setQuickForm((v) => (v === "extra" ? "none" : "extra"));
                           setQuickCategory("otro");
+                          const firstInc = finCategories?.incomeCategories[0];
+                          setQuickParentCatId(firstInc?.id ?? "");
+                          setQuickSubCatId(firstInc?.subcategories[0]?.id ?? "");
                           setQuickMethodId(store.paymentMethods[0]?.id ?? "");
                         }}
                         className="press-response flex min-h-9 items-center gap-1 rounded-xl bg-success/15 px-3 text-xs font-bold text-success ring-1 ring-success/30"
@@ -830,6 +846,9 @@ export function CashShiftView({
                           haptics.tap();
                           setQuickForm((v) => (v === "expense" ? "none" : "expense"));
                           setQuickCategory("insumos");
+                          const firstExp = finCategories?.expenseCategories[0];
+                          setQuickParentCatId(firstExp?.id ?? "");
+                          setQuickSubCatId(firstExp?.subcategories[0]?.id ?? "");
                           setQuickMethodId(store.paymentMethods[0]?.id ?? "");
                         }}
                         className="press-response flex min-h-9 items-center gap-1 rounded-xl bg-destructive/15 px-3 text-xs font-bold text-destructive ring-1 ring-destructive/30"
@@ -843,24 +862,75 @@ export function CashShiftView({
 
                 {canEdit && quickForm !== "none" && (
                   <div className="space-y-2.5 rounded-xl border border-white/15 bg-background/70 p-3">
-                    <div className="flex flex-wrap gap-1.5">
-                      {(quickForm === "expense" ? EXPENSE_CATEGORIES : EXTRA_CATEGORIES).map(
-                        (c) => (
-                          <button
-                            key={c.id}
-                            type="button"
-                            onClick={() => setQuickCategory(c.id)}
-                            className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold ${
-                              quickCategory === c.id
-                                ? "border-primary bg-primary/20 text-primary"
-                                : "border-white/10 bg-card text-muted-foreground"
-                            }`}
-                          >
-                            {c.label}
-                          </button>
-                        ),
-                      )}
-                    </div>
+                    {(() => {
+                      const tree =
+                        quickForm === "expense"
+                          ? (finCategories?.expenseCategories ?? [])
+                          : (finCategories?.incomeCategories ?? []);
+                      if (tree.length > 0) {
+                        const effectiveParentId =
+                          tree.some((p) => p.id === quickParentCatId)
+                            ? quickParentCatId
+                            : (tree[0]?.id ?? "");
+                        const subs =
+                          tree.find((p) => p.id === effectiveParentId)?.subcategories ?? [];
+                        const effectiveSubId =
+                          subs.some((s) => s.id === quickSubCatId) ? quickSubCatId : "";
+                        return (
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <select
+                              value={effectiveParentId}
+                              onChange={(e) => {
+                                const nextP = e.target.value;
+                                setQuickParentCatId(nextP);
+                                const nextSubs =
+                                  tree.find((p) => p.id === nextP)?.subcategories ?? [];
+                                setQuickSubCatId(nextSubs[0]?.id ?? "");
+                              }}
+                              className="rounded-xl border border-white/15 bg-card px-2.5 py-2 text-xs font-bold"
+                            >
+                              {tree.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              value={effectiveSubId}
+                              onChange={(e) => setQuickSubCatId(e.target.value)}
+                              className="rounded-xl border border-white/15 bg-card px-2.5 py-2 text-xs font-semibold"
+                            >
+                              <option value="">General (sin subcategoría)</option>
+                              {subs.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="flex flex-wrap gap-1.5">
+                          {(quickForm === "expense" ? EXPENSE_CATEGORIES : EXTRA_CATEGORIES).map(
+                            (c) => (
+                              <button
+                                key={c.id}
+                                type="button"
+                                onClick={() => setQuickCategory(c.id)}
+                                className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold ${
+                                  quickCategory === c.id
+                                    ? "border-primary bg-primary/20 text-primary"
+                                    : "border-white/10 bg-card text-muted-foreground"
+                                }`}
+                              >
+                                {c.label}
+                              </button>
+                            ),
+                          )}
+                        </div>
+                      );
+                    })()}
                     <div className="grid gap-2 sm:grid-cols-12">
                       <input
                         type="text"
@@ -1103,6 +1173,49 @@ export function CashShiftView({
               </p>
             </div>
           </div>
+
+          {/* Acceso directo a Cuentas del Personal / Nómina y Mi Cuenta */}
+          {(onOpenTeamPayroll || onOpenMyAccount) && (
+            <div className="solid-card flex flex-wrap items-center justify-between gap-3 rounded-2xl border-primary/25 p-4">
+              <div className="flex items-center gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary/15 text-primary">
+                  <Wallet className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="font-display text-sm font-bold text-foreground">
+                    {isAdmin ? "Cuentas del Personal, Adelantos y Nómina" : "Mi Cuenta Personal"}
+                  </h3>
+                  <p className="text-xs text-muted-foreground">
+                    {isAdmin
+                      ? "Revisa consumos del equipo, carga adelantos o novedades y descuéntalos al pagar turnos."
+                      : "Consulta tus consumos del turno, adelantos y saldo pendiente antes de tu liquidación."}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {onOpenMyAccount && (
+                  <button
+                    type="button"
+                    onClick={onOpenMyAccount}
+                    className="press-response flex min-h-9 items-center gap-1.5 rounded-xl bg-secondary px-3 text-xs font-bold text-foreground"
+                  >
+                    <Wallet className="h-3.5 w-3.5" />
+                    Mi Cuenta
+                  </button>
+                )}
+                {isAdmin && onOpenTeamPayroll && (
+                  <button
+                    type="button"
+                    onClick={onOpenTeamPayroll}
+                    className="press-response flex min-h-9 items-center gap-1.5 rounded-xl bg-primary px-3.5 text-xs font-bold text-primary-foreground"
+                  >
+                    <Users className="h-3.5 w-3.5" />
+                    Liquidar Personal / Nómina
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="grid gap-5 lg:grid-cols-2">
             {/* Columna Izquierda: NOS DEBEN (Clientes) */}

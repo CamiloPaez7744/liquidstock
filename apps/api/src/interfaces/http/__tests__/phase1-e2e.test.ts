@@ -1925,22 +1925,36 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
     expect(houseComboLine?.presentationNameSnap).toContain("Empanadas");
 
     // 12) Branch Timezone (America/Bogota) Promotion Discount E2E across UTC midnight boundary!
-    // Tuesday 2026-12-01 20:30 America/Bogota == Wednesday 2026-12-02T01:30:00.000Z in UTC!
+    // Compute today's America/Bogota date + 20:30 Bogota (= next UTC day 01:30Z, within 24h drift window)
+    const bogotaParts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Bogota",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date());
+    const bY = Number(bogotaParts.find((p) => p.type === "year")?.value);
+    const bM = Number(bogotaParts.find((p) => p.type === "month")?.value);
+    const bD = Number(bogotaParts.find((p) => p.type === "day")?.value);
+    const bogotaDateStr = `${bY}-${String(bM).padStart(2, "0")}-${String(bD).padStart(2, "0")}`;
+    const bogotaNightUtc = new Date(Date.UTC(bY, bM - 1, bD + 1, 1, 30, 0)); // 20:30 Bogota (UTC-5)
+    const bogotaJsDay = new Date(Date.UTC(bY, bM - 1, bD, 12, 0, 0)).getUTCDay();
+    const bogotaIsoDay = bogotaJsDay === 0 ? 7 : bogotaJsDay;
+
     const tzPromoRes = await app.inject({
       method: "POST",
       url: `/api/v1/branches/${branchId}/promotions`,
       headers: authHeader(adminToken),
       payload: {
-        name: "Martes Noche 2x1",
+        name: "Noche 2x1 TZ",
         ruleType: "bxgy",
         scopeType: "presentation",
         applicationMode: "automatic",
         targetId: ipaPresId,
-        daysOfWeek: [2], // Tuesday in Bogota
+        daysOfWeek: [bogotaIsoDay],
         startTime: "19:00",
         endTime: "22:00",
-        validFrom: "2026-12-01",
-        validUntil: "2026-12-01",
+        validFrom: bogotaDateStr,
+        validUntil: bogotaDateStr,
         config: { buyQty: 2, payQty: 1, minQuantity: 1 },
         priority: 1,
       },
@@ -1966,7 +1980,7 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
             deviceId: "bogota-night-pos",
             userId: adminUserId,
             commandType: "OPEN_TABLE_SESSION",
-            clientHlc: "2026-12-02T01:30:00.000Z", // 20:30 Bogota (Tue Dec 1)
+            clientHlc: bogotaNightUtc.toISOString(),
             payload: { tableSessionId: tzSessId, diningTableId: null, subAccountId: tzSubId, label: "Mesa 2x1 TZ" },
           },
           {
@@ -1975,7 +1989,7 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
             deviceId: "bogota-night-pos",
             userId: adminUserId,
             commandType: "ADD_ORDER_ITEM",
-            clientHlc: "2026-12-02T01:30:00.000Z", // 20:30 Bogota (Tue Dec 1)
+            clientHlc: bogotaNightUtc.toISOString(),
             payload: {
               orderItemId: tzOrderItemId,
               subAccountId: tzSubId,
@@ -2124,5 +2138,407 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
     expect(allyExpenseEntry?.referenceType).toBe("ally_settlement");
     expect(allyExpenseEntry?.paymentMethodId).toBe(vaultId);
     expect(allyExpenseEntry?.amount).toBe(settleAllyRes.json().totalSettled);
+
+    // 16) Staff Personal Accounts ("Mi Cuenta"): waiter consumption, 3-min self-void guard,
+    //     cash advance, payroll deduction net cash, configurable staff pricing, owner draw & direct payment!
+    const waiterMeInitial = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/staff-accounts/me`,
+      headers: authHeader(waiterToken),
+    });
+    expect(waiterMeInitial.statusCode).toBe(200);
+    const waiterUserId = waiterMeInitial.json().user.id as string;
+
+    const adminMeInitial = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/staff-accounts/me`,
+      headers: authHeader(adminToken),
+    });
+    expect(adminMeInitial.statusCode).toBe(200);
+    const staffAdminId = adminMeInitial.json().user.id as string;
+
+    // Waiter cannot view team-wide accounts or log on admin's account
+    const waiterTeamBlocked = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/staff-accounts`,
+      headers: authHeader(waiterToken),
+    });
+    expect(waiterTeamBlocked.statusCode).toBe(403);
+
+    const waiterOtherBlocked = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/${staffAdminId}/consumption`,
+      headers: authHeader(waiterToken),
+      payload: { presentationId: presPintaId, quantity: 1 },
+    });
+    expect(waiterOtherBlocked.statusCode).toBe(403);
+
+    // Capture keg stock before staff consumption
+    const kegBeforeStaff = await db.query<{ current_stock_base: string }>(
+      `SELECT current_stock_base::text FROM inventory_items WHERE id = $1`,
+      [kegId],
+    );
+    const stockBeforeStaff = Number(kegBeforeStaff.rows[0]?.current_stock_base ?? "0");
+
+    // Waiter logs 1 Pinta on own Mi Cuenta (default catalog pricing) -> deducts stock
+    const waiterCons1 = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/${waiterUserId}/consumption`,
+      headers: authHeader(waiterToken),
+      payload: { presentationId: presPintaId, quantity: 1, notes: "Prueba turno" },
+    });
+    expect(waiterCons1.statusCode).toBe(201);
+    const cons1Id = waiterCons1.json().id as string;
+    const cons1Price = waiterCons1.json().amount as number;
+    expect(cons1Price).toBeGreaterThan(0);
+
+    const kegAfterStaff1 = await db.query<{ current_stock_base: string }>(
+      `SELECT current_stock_base::text FROM inventory_items WHERE id = $1`,
+      [kegId],
+    );
+    expect(Number(kegAfterStaff1.rows[0]?.current_stock_base ?? "0")).toBeLessThan(stockBeforeStaff);
+
+    // Waiter self-voids within 3 minutes -> succeeds and restores stock!
+    const selfVoidOk = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/entries/${cons1Id}/void`,
+      headers: authHeader(waiterToken),
+      payload: { reason: "Toqué por error" },
+    });
+    expect(selfVoidOk.statusCode).toBe(200);
+
+    const kegAfterVoid = await db.query<{ current_stock_base: string }>(
+      `SELECT current_stock_base::text FROM inventory_items WHERE id = $1`,
+      [kegId],
+    );
+    expect(Number(kegAfterVoid.rows[0]?.current_stock_base ?? "0")).toBe(stockBeforeStaff);
+
+    // Waiter logs another consumption; simulate 4 minutes elapsed -> waiter self-void blocked (403)!
+    const waiterCons2 = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/${waiterUserId}/consumption`,
+      headers: authHeader(waiterToken),
+      payload: { presentationId: presPintaId, quantity: 1 },
+    });
+    expect(waiterCons2.statusCode).toBe(201);
+    const cons2Id = waiterCons2.json().id as string;
+    const cons2Amount = waiterCons2.json().amount as number;
+
+    await db.query(
+      `UPDATE staff_account_entries SET created_at = now() - interval '4 minutes' WHERE id = $1`,
+      [cons2Id],
+    );
+
+    const selfVoidExpired = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/entries/${cons2Id}/void`,
+      headers: authHeader(waiterToken),
+      payload: { reason: "Tarde" },
+    });
+    expect(selfVoidExpired.statusCode).toBe(403);
+    expect(selfVoidExpired.json().error).toBe("STAFF_SELF_VOID_EXPIRED");
+
+    // Admin adds a $20,000 cash advance from cashMethodId + $5,000 breakage charge
+    const advanceRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/${waiterUserId}/adjustments`,
+      headers: authHeader(adminToken),
+      payload: {
+        entryType: "cash_advance",
+        amount: 20000,
+        description: "Adelanto transporte",
+        paymentMethodId: cashMethodId,
+      },
+    });
+    expect(advanceRes.statusCode).toBe(201);
+    expect(advanceRes.json().cashExpenseId).toBeTruthy();
+
+    const chargeRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/${waiterUserId}/adjustments`,
+      headers: authHeader(adminToken),
+      payload: {
+        entryType: "charge_adjustment",
+        amount: 5000,
+        description: "Vaso roto",
+      },
+    });
+    expect(chargeRes.statusCode).toBe(201);
+
+    // Admin settles waiter via payroll_deduction (Gross $100,000 - (cons2 + 20k + 5k))
+    const expectedWaiterTotal = cons2Amount + 20000 + 5000;
+    const expectedNetPayroll = 100000 - expectedWaiterTotal;
+    const payrollSettleRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/${waiterUserId}/settle`,
+      headers: authHeader(adminToken),
+      payload: {
+        settlementMode: "payroll_deduction",
+        grossPayrollAmount: 100000,
+        paymentMethodId: cashMethodId,
+        notes: "Pago turno sábado",
+      },
+    });
+    expect(payrollSettleRes.statusCode).toBe(200);
+    expect(payrollSettleRes.json().settledEntriesTotal).toBe(expectedWaiterTotal);
+    expect(payrollSettleRes.json().netCashAmount).toBe(expectedNetPayroll);
+    expect(payrollSettleRes.json().cashExpenseId).toBeTruthy();
+
+    // Verify waiter's pending balance is now $0
+    const waiterMeAfter = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/staff-accounts/me`,
+      headers: authHeader(waiterToken),
+    });
+    expect(waiterMeAfter.json().pendingBalance).toBe(0);
+
+    // Admin configures 25% staff discount, logs consumption on Admin's own account, and settles as owner_draw
+    const pricingPatch = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/branches/${branchId}/settings`,
+      headers: authHeader(adminToken),
+      payload: { staffPricingMode: "discount_pct", staffDiscountPct: 25 },
+    });
+    expect(pricingPatch.statusCode).toBe(200);
+    expect(pricingPatch.json().staffPricingMode).toBe("discount_pct");
+    expect(pricingPatch.json().staffDiscountPct).toBe(25);
+
+    const adminCons1 = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/${staffAdminId}/consumption`,
+      headers: authHeader(adminToken),
+      payload: { presentationId: presPintaId, quantity: 1 },
+    });
+    expect(adminCons1.statusCode).toBe(201);
+    expect(adminCons1.json().chargedUnitPrice).toBe(
+      Math.round(adminCons1.json().catalogUnitPrice * 0.75 * 100) / 100,
+    );
+    const ownerDrawAmount = adminCons1.json().amount as number;
+
+    const ownerDrawSettle = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/${staffAdminId}/settle`,
+      headers: authHeader(adminToken),
+      payload: { settlementMode: "owner_draw", notes: "Consumo socio" },
+    });
+    expect(ownerDrawSettle.statusCode).toBe(200);
+    expect(ownerDrawSettle.json().netCashAmount).toBe(0);
+
+    // Admin logs another consumption and pays directly into Bodega (vaultId)
+    const adminCons2 = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/${staffAdminId}/consumption`,
+      headers: authHeader(adminToken),
+      payload: { presentationId: presPintaId, quantity: 1 },
+    });
+    expect(adminCons2.statusCode).toBe(201);
+    const directPayAmount = adminCons2.json().amount as number;
+
+    const directPaySettle = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/staff-accounts/${staffAdminId}/settle`,
+      headers: authHeader(adminToken),
+      payload: {
+        settlementMode: "direct_payment",
+        paymentMethodId: vaultId,
+        notes: "Pago directo admin",
+      },
+    });
+    expect(directPaySettle.statusCode).toBe(200);
+    expect(directPaySettle.json().cashExtraId).toBeTruthy();
+    expect(directPaySettle.json().netCashAmount).toBe(directPayAmount);
+
+    // Verify Finance Ledger reflects staff_advance, staff_payroll, staff_payment, and ownerDraw summary!
+    const financeAfterStaff = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/finance/ledger?period=daily`,
+      headers: authHeader(adminToken),
+    });
+    expect(financeAfterStaff.statusCode).toBe(200);
+    const finEntries = financeAfterStaff.json().entries as Array<{
+      id: string;
+      referenceType: string | null;
+      amount: number;
+    }>;
+    expect(finEntries.find((e) => e.id === advanceRes.json().cashExpenseId)?.referenceType).toBe(
+      "staff_advance",
+    );
+    expect(finEntries.find((e) => e.id === payrollSettleRes.json().cashExpenseId)?.referenceType).toBe(
+      "staff_payroll",
+    );
+    expect(finEntries.find((e) => e.id === payrollSettleRes.json().cashExpenseId)?.amount).toBe(
+      expectedNetPayroll,
+    );
+    expect(finEntries.find((e) => e.id === directPaySettle.json().cashExtraId)?.referenceType).toBe(
+      "staff_payment",
+    );
+    expect(financeAfterStaff.json().staffSummary.periodOwnerDrawValue).toBe(ownerDrawAmount);
+
+    // 17) Hierarchical Finance Categories & Subcategories, Yearly Rent Filtering & Custom Date Comparison!
+    const finCatsRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/finance/categories`,
+      headers: authHeader(adminToken),
+    });
+    expect(finCatsRes.statusCode).toBe(200);
+    const expenseTree = finCatsRes.json().expenseCategories as Array<{
+      id: string;
+      code: string | null;
+      name: string;
+      subcategories: Array<{ id: string; code: string | null; name: string }>;
+    }>;
+    const incomeTree = finCatsRes.json().incomeCategories as Array<{
+      id: string;
+      code: string | null;
+      name: string;
+      subcategories: Array<{ id: string; code: string | null; name: string }>;
+    }>;
+    const gastosFijos = expenseTree.find((c) => c.code === "gastos_fijos");
+    const arriendoSub = gastosFijos?.subcategories.find((s) => s.code === "arriendo");
+    const gastosVariables = expenseTree.find((c) => c.code === "gastos_variables");
+    const aseoSub = gastosVariables?.subcategories.find((s) => s.code === "aseo");
+    expect(gastosFijos).toBeTruthy();
+    expect(arriendoSub).toBeTruthy();
+    expect(aseoSub).toBeTruthy();
+    expect(incomeTree.length).toBeGreaterThanOrEqual(2);
+
+    // Waiter cannot create categories (403)
+    const waiterCatBlocked = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/finance/categories`,
+      headers: authHeader(waiterToken),
+      payload: { direction: "expense", name: "No autorizado" },
+    });
+    expect(waiterCatBlocked.statusCode).toBe(403);
+
+    // Admin creates custom expense category + subcategory (and 3rd-level nesting is blocked with 400)
+    const customParentRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/finance/categories`,
+      headers: authHeader(adminToken),
+      payload: { direction: "expense", name: "Inversiones Bar", colorToken: "magenta" },
+    });
+    expect(customParentRes.statusCode).toBe(201);
+    const customParentId = customParentRes.json().id as string;
+
+    const customSubRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/finance/categories`,
+      headers: authHeader(adminToken),
+      payload: { direction: "expense", parentId: customParentId, name: "Equipos de Barra" },
+    });
+    expect(customSubRes.statusCode).toBe(201);
+    const customSubId = customSubRes.json().id as string;
+
+    const tooDeepRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/finance/categories`,
+      headers: authHeader(adminToken),
+      payload: { direction: "expense", parentId: customSubId, name: "Nivel 3 Inválido" },
+    });
+    expect(tooDeepRes.statusCode).toBe(400);
+    expect(tooDeepRes.json().error).toBe("MAX_CATEGORY_DEPTH");
+
+    // Admin creates custom income category (independent from expenses)
+    const customIncRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/finance/categories`,
+      headers: authHeader(adminToken),
+      payload: { direction: "income", name: "Patrocinios", colorToken: "emerald" },
+    });
+    expect(customIncRes.statusCode).toBe(201);
+    const customIncId = customIncRes.json().id as string;
+
+    // Record Jan & Feb rent under Gastos Fijos / Arriendo + Aseo expense
+    const currentYear = new Date().getFullYear();
+    const janRentRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/cash-expenses`,
+      headers: authHeader(adminToken),
+      payload: {
+        paymentMethodId: vaultId,
+        financeCategoryId: arriendoSub!.id,
+        description: "Arriendo local Enero",
+        amount: 2000000,
+        entryDate: `${currentYear}-01-05`,
+      },
+    });
+    expect(janRentRes.statusCode).toBe(201);
+
+    const febRentRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/cash-expenses`,
+      headers: authHeader(adminToken),
+      payload: {
+        paymentMethodId: vaultId,
+        financeCategoryId: arriendoSub!.id,
+        description: "Arriendo local Febrero",
+        amount: 2200000,
+        entryDate: `${currentYear}-02-05`,
+      },
+    });
+    expect(febRentRes.statusCode).toBe(201);
+
+    const aseoExpRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/cash-expenses`,
+      headers: authHeader(adminToken),
+      payload: {
+        paymentMethodId: cashMethodId,
+        financeCategoryId: aseoSub!.id,
+        description: "Insumos de aseo salón",
+        amount: 150000,
+        entryDate: `${currentYear}-02-10`,
+      },
+    });
+    expect(aseoExpRes.statusCode).toBe(201);
+
+    // Filter full year by Arriendo subcategory -> exact $4,200,000 + categoryPath + monthly buckets
+    const yearlyRentRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/finance/ledger?period=yearly&subcategoryId=${arriendoSub!.id}`,
+      headers: authHeader(adminToken),
+    });
+    expect(yearlyRentRes.statusCode).toBe(200);
+    const yearlyRentBody = yearlyRentRes.json();
+    expect(yearlyRentBody.analytics.filteredTotals.currentOutflows).toBe(4200000);
+    expect(yearlyRentBody.entries.length).toBe(2);
+    expect(yearlyRentBody.entries[0].categoryPath).toBe("Gastos Fijos / Arriendo");
+    const janBucket = (
+      yearlyRentBody.analytics.series as Array<{ bucket: string; currentOutflows: number }>
+    ).find((b) => b.bucket === `${currentYear}-01`);
+    const febBucket = (
+      yearlyRentBody.analytics.series as Array<{ bucket: string; currentOutflows: number }>
+    ).find((b) => b.bucket === `${currentYear}-02`);
+    expect(janBucket?.currentOutflows).toBe(2000000);
+    expect(febBucket?.currentOutflows).toBe(2200000);
+
+    // Compare Feb vs Jan custom date ranges on Arriendo -> +10% delta!
+    const compareRentRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/finance/ledger?period=custom&startDate=${currentYear}-02-01&endDate=${currentYear}-02-28&compare=custom&compareStartDate=${currentYear}-01-01&compareEndDate=${currentYear}-01-31&subcategoryId=${arriendoSub!.id}`,
+      headers: authHeader(adminToken),
+    });
+    expect(compareRentRes.statusCode).toBe(200);
+    expect(compareRentRes.json().analytics.filteredTotals.currentOutflows).toBe(2200000);
+    expect(compareRentRes.json().analytics.filteredTotals.compareOutflows).toBe(2000000);
+    expect(compareRentRes.json().analytics.filteredTotals.outflowsDeltaPct).toBe(10);
+
+    // Unused category deletes cleanly; used category soft-archives preserving history!
+    const deleteUnusedRes = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/branches/${branchId}/finance/categories/${customIncId}`,
+      headers: authHeader(adminToken),
+    });
+    expect(deleteUnusedRes.statusCode).toBe(200);
+    expect(deleteUnusedRes.json().deleted).toBe(true);
+
+    const archiveUsedRes = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/branches/${branchId}/finance/categories/${arriendoSub!.id}`,
+      headers: authHeader(adminToken),
+    });
+    expect(archiveUsedRes.statusCode).toBe(200);
+    expect(archiveUsedRes.json().archived).toBe(true);
   });
 });

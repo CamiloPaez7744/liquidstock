@@ -10,6 +10,7 @@ import {
   Settings2,
   Users,
   UtensilsCrossed,
+  Wallet,
   Wifi,
 } from "lucide-react";
 import {
@@ -36,10 +37,12 @@ import { FinanceLedgerView } from "./features/finance/FinanceLedgerView.js";
 import { InventoryView } from "./features/inventory/InventoryView.js";
 import { KpisView } from "./features/kpis/KpisView.js";
 import { BarConfigView } from "./features/settings/BarConfigView.js";
+import { MyStaffAccountModal } from "./features/staff-accounts/MyStaffAccountModal.js";
 import { SuperAdminDashboard } from "./features/superadmin/SuperAdminDashboard.js";
 import { TablesPosView } from "./features/tables-pos/TablesPosView.js";
 import { UsersBranchesView } from "./features/users/UsersBranchesView.js";
 import { FeedbackProvider } from "./shared/components/FeedbackProvider.js";
+import { formatCOP } from "./shared/lib/format.js";
 import { haptics } from "./shared/lib/haptics.js";
 
 type PosSection = AppModuleId;
@@ -69,6 +72,9 @@ function AuthenticatedPosShell({
   onLogout: () => void;
 }) {
   const [section, setSection] = useState<PosSection>("pos");
+  const [financeInitialTab, setFinanceInitialTab] = useState<"ledger" | "staff">("ledger");
+  const [showMyAccount, setShowMyAccount] = useState(false);
+  const [myStaffBalance, setMyStaffBalance] = useState(0);
   const [organizations, setOrganizations] = useState<OrganizationProfile[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatusSnapshot>({
     connectivity: "online",
@@ -121,6 +127,27 @@ function AuthenticatedPosShell({
 
   useEffect(() => {
     void refreshProfile();
+  }, []);
+
+  const refreshMyStaffBalance = useCallback(async () => {
+    if (!activeBranchId) return;
+    try {
+      const meAcc = await apiFetch<{ pendingBalance: number }>(
+        `/api/v1/branches/${activeBranchId}/staff-accounts/me`,
+      );
+      setMyStaffBalance(meAcc.pendingBalance ?? 0);
+    } catch {
+      // Offline or unauthenticated
+    }
+  }, [activeBranchId]);
+
+  useEffect(() => {
+    void refreshMyStaffBalance();
+  }, [refreshMyStaffBalance]);
+
+  const handleOpenTeamPayroll = useCallback(() => {
+    setFinanceInitialTab("staff");
+    setSection("finance");
   }, []);
 
   const branchRolePermissions = resolveBranchRolePermissions(store.branch?.rolePermissions);
@@ -187,7 +214,29 @@ function AuthenticatedPosShell({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-          <div className="hidden items-center gap-1.5 rounded-full bg-secondary/80 px-3 py-1.5 text-xs font-semibold sm:flex">
+          <button
+            type="button"
+            onClick={() => {
+              haptics.tap();
+              setShowMyAccount(true);
+            }}
+            title="Mi Cuenta Personal (consumos y novedades)"
+            className={`press-response flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-bold ${
+              myStaffBalance > 0
+                ? "bg-primary/15 text-primary ring-1 ring-primary/40"
+                : "bg-secondary/80 text-foreground hover:bg-secondary"
+            }`}
+          >
+            <Wallet className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden sm:inline">Mi Cuenta</span>
+            {myStaffBalance !== 0 && (
+              <span className="rounded-full bg-background/70 px-1.5 py-0.5 text-[10px] font-bold tabular-nums">
+                {formatCOP(myStaffBalance)}
+              </span>
+            )}
+          </button>
+
+          <div className="hidden items-center gap-1.5 rounded-full bg-secondary/80 px-3 py-1.5 text-xs font-semibold md:flex">
             <span className="max-w-28 truncate">{session.user.fullName}</span>
             <span className="rounded-full bg-primary/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-primary">
               {activeRole === "admin" ? "Admin" : activeRole === "cashier" ? "Caja" : "Mesero"}
@@ -287,12 +336,18 @@ function AuthenticatedPosShell({
               canEdit={canEditModule("cash")}
               canEditFinance={canEditModule("finance")}
               isAdmin={isAdmin}
+              onOpenMyAccount={() => setShowMyAccount(true)}
+              onOpenTeamPayroll={isAdmin ? handleOpenTeamPayroll : undefined}
             />
           ) : currentSection === "finance" ? (
             <FinanceLedgerView
               store={store}
               branchId={activeBranchId}
               canEdit={canEditModule("finance")}
+              isAdmin={isAdmin}
+              initialTab={financeInitialTab}
+              onTabChange={setFinanceInitialTab}
+              onStaffChanged={refreshMyStaffBalance}
             />
           ) : currentSection === "kpis" ? (
             <KpisView store={store} branchId={activeBranchId} />
@@ -348,6 +403,17 @@ function AuthenticatedPosShell({
             );
           })}
         </nav>
+      )}
+      {/* Modal Mi Cuenta Personal (Meseros, Cajeros y Admins) */}
+      {showMyAccount && activeBranchId && (
+        <MyStaffAccountModal
+          store={store}
+          branchId={activeBranchId}
+          isAdmin={isAdmin}
+          onClose={() => setShowMyAccount(false)}
+          onBalanceChange={(bal) => setMyStaffBalance(bal)}
+          onOpenTeamPayroll={isAdmin ? handleOpenTeamPayroll : undefined}
+        />
       )}
     </div>
   );
