@@ -208,7 +208,7 @@ const comboFixedRecipeInputSchema = z.object({
 
 const comboTemplateSchema = z.object({
   name: z.string().trim().min(1).max(120),
-  shortLabel: z.string().trim().max(32).optional().nullable(),
+  shortLabel: z.string().trim().max(60).optional().nullable(),
   scopeType: z.enum(["category", "product"]),
   targetId: z.string().uuid(),
   presentationGroup: presentationGroupEnum,

@@ -7,6 +7,7 @@ import {
   evaluateLinePromotion,
   evaluateSubAccountPromotion,
   explodePresentationSale,
+  formatComboDisplayLabel,
   generateUuidV7,
   isPromotionEligibleAt,
   type Ally,
@@ -542,9 +543,8 @@ export function useLiquiStock(branchId: string, authenticatedUserId: string) {
       const unitPrice = comboTemplate
         ? computeComboTemplatePrice(comboTemplate, presentation.salePrice)
         : presentation.salePrice;
-      const comboBaseQty = Math.max(1, comboTemplate?.baseQuantity ?? 1);
       const effectivePresentationName = comboTemplate
-        ? `${comboBaseQty > 1 ? `${comboBaseQty}× ` : ""}${presentation.name} + ${comboTemplate.shortLabel || comboTemplate.name}`
+        ? formatComboDisplayLabel(comboTemplate, presentation.name)
         : presentation.name;
       const effectiveProductKind = comboTemplate ? "combo" : product.productKind;
       const effectiveAllyId = comboTemplate?.allyId ?? presentation.allyId ?? product.allyId ?? null;

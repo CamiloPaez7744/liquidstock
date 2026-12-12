@@ -1921,8 +1921,7 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
       }>
     ).find((oi) => oi.subAccountId === houseComboSubId);
     expect(houseComboLine?.lineTotal).toBe(35000);
-    expect(houseComboLine?.presentationNameSnap).toContain("2×");
-    expect(houseComboLine?.presentationNameSnap).toContain("Empanadas");
+    expect(houseComboLine?.presentationNameSnap).toBe("Empanadas");
 
     // 12) Branch Timezone (America/Bogota) Promotion Discount E2E across UTC midnight boundary!
     // Compute today's America/Bogota date + 20:30 Bogota (= next UTC day 01:30Z, within 24h drift window)

@@ -6,6 +6,7 @@ import {
   evaluateLinePromotion,
   evaluateSubAccountPromotion,
   explodePresentationSale,
+  formatComboDisplayLabel,
   generateUuidV7,
   isPromotionEligibleAt,
   type BranchFeatureFlags,
@@ -852,9 +853,8 @@ export class PostgresSyncRepository implements ISyncRepository {
             ? computeComboTemplatePrice(comboTemplate, Number(pres.sale_price))
             : Number(pres.sale_price);
           let lineTotal = unitPrice * quantity;
-          const comboBaseQty = Math.max(1, comboTemplate?.baseQuantity ?? 1);
           const effectivePresentationName = comboTemplate
-            ? `${comboBaseQty > 1 ? `${comboBaseQty}× ` : ""}${pres.name} + ${comboTemplate.shortLabel || comboTemplate.name}`
+            ? formatComboDisplayLabel(comboTemplate, pres.name)
             : pres.name;
           const effectiveProductKind: ProductKind = comboTemplate ? "combo" : pres.product_kind;
           const effectiveAllyId = comboTemplate?.allyId ?? pres.ally_id;

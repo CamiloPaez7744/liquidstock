@@ -4,6 +4,7 @@ import {
   buildComboPresentationForExplosion,
   computeComboTemplatePrice,
   explodePresentationSale,
+  formatComboDisplayLabel,
   type ComboTemplate,
   type ProductPresentation,
 } from "@liquistock/domain";
@@ -313,7 +314,7 @@ export function StaffConsumptionPicker({
                       >
                         <Sparkles className="h-3 w-3 shrink-0 text-accent" />
                         <span className="font-semibold text-foreground">
-                          {tpl.shortLabel || tpl.name}
+                          {formatComboDisplayLabel(tpl, basePres.shortLabel ?? basePres.name)}
                         </span>
                         <span className="font-bold tabular-nums text-accent">
                           {busy ? "..." : formatCOP(price.chargedPrice * quantity)}

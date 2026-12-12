@@ -136,6 +136,21 @@ export function computeComboTemplatePrice(
 }
 
 /**
+ * Formats the display label of a combo for POS buttons, tickets, and Mi Cuenta:
+ * - If the admin set a custom name (`shortLabel`, e.g. "Combo 1"), returns it directly.
+ * - Otherwise falls back to "<qty× ><presentation> + <companion name>".
+ */
+export function formatComboDisplayLabel(
+  template: Pick<ComboTemplate, "name" | "shortLabel" | "baseQuantity">,
+  basePresentationLabel: string,
+): string {
+  const customName = template.shortLabel?.trim();
+  if (customName) return customName;
+  const baseQty = Math.max(1, Math.trunc(template.baseQuantity ?? 1));
+  return `${baseQty > 1 ? `${baseQty}× ` : ""}${basePresentationLabel} + ${template.name}`;
+}
+
+/**
  * Builds the effective presentation recipes for a unified combo sale:
  * - Scales the chosen drink's own recipes by `template.baseQuantity` (preserving foam/pour loss)
  * - Appends any fixed in-house companion ingredients (`template.fixedRecipes`) so BOTH

@@ -8,6 +8,7 @@ import {
   evaluatePresentationAvailability,
   evaluateSubAccountPromotion,
   explodePresentationSale,
+  formatComboDisplayLabel,
   generateUuidV7,
   getQuickPromoOffersForPresentation,
   isPromotionEligibleAt,
@@ -703,6 +704,29 @@ describe("LiquiStock Domain Core", () => {
     });
     expect(promoRes.discountAmount).toBe(0);
     expect(promoRes.netTotal).toBe(20000);
+  });
+
+  it("formats combo display label with optional custom name or falls back to presentation + companion", () => {
+    expect(
+      formatComboDisplayLabel(
+        { name: "Perro Caliente", shortLabel: "Combo 1", baseQuantity: 1 },
+        "Vaso 330ml",
+      ),
+    ).toBe("Combo 1");
+
+    expect(
+      formatComboDisplayLabel(
+        { name: "Perro Caliente", shortLabel: null, baseQuantity: 1 },
+        "Vaso 330ml",
+      ),
+    ).toBe("Vaso 330ml + Perro Caliente");
+
+    expect(
+      formatComboDisplayLabel(
+        { name: "3 Empanadas", shortLabel: "   ", baseQuantity: 2 },
+        "Pinta 500ml",
+      ),
+    ).toBe("2× Pinta 500ml + 3 Empanadas");
   });
 });
 

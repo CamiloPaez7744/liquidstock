@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  formatComboDisplayLabel,
   isAllyOpenAt,
   type ComboTemplate,
   type DisplayUnit,
@@ -493,20 +494,31 @@ export function CentralizedCombosTab({
             </div>
 
             <div className="grid gap-2 sm:grid-cols-2">
-              <input
-                type="text"
-                placeholder="Nombre del acompañamiento (ej. Perro Caliente, Salchipapa, Empanadas)"
-                value={comboName}
-                onChange={(e) => setComboName(e.target.value)}
-                className="rounded-xl border border-white/15 bg-card px-3 py-2"
-              />
-              <input
-                type="text"
-                placeholder="Etiqueta corta en botón POS (opcional, ej. Perro)"
-                value={shortLabel}
-                onChange={(e) => setShortLabel(e.target.value)}
-                className="rounded-xl border border-white/15 bg-card px-3 py-2"
-              />
+              <label className="space-y-1">
+                <span className="block text-[11px] font-semibold text-muted-foreground">
+                  Acompañamiento / detalle *
+                </span>
+                <input
+                  type="text"
+                  placeholder="Ej. Perro Caliente, Salchipapa, Empanadas"
+                  value={comboName}
+                  onChange={(e) => setComboName(e.target.value)}
+                  className="w-full rounded-xl border border-white/15 bg-card px-3 py-2"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-[11px] font-semibold text-muted-foreground">
+                  Nombre personalizado en POS (opcional)
+                </span>
+                <input
+                  type="text"
+                  maxLength={60}
+                  placeholder={`Ej. Combo 1 (vacío → "${presGroup} + acompañamiento")`}
+                  value={shortLabel}
+                  onChange={(e) => setShortLabel(e.target.value)}
+                  className="w-full rounded-xl border border-white/15 bg-card px-3 py-2"
+                />
+              </label>
             </div>
 
             {(companionType === "ally" || companionType === "both") && (
@@ -691,8 +703,14 @@ export function CentralizedCombosTab({
                     {" "}
                     → botón{" "}
                     <strong className="text-warning">
-                      {Number(baseQuantity) > 1 ? `${baseQuantity}× ` : ""}
-                      {presGroup} + {shortLabel.trim() || comboName.trim()}
+                      {formatComboDisplayLabel(
+                        {
+                          name: comboName.trim(),
+                          shortLabel: shortLabel.trim() || null,
+                          baseQuantity: Math.max(1, Math.trunc(Number(baseQuantity) || 1)),
+                        },
+                        presGroup,
+                      )}
                     </strong>{" "}
                     (
                     {pricingMode === "fixed_price"
@@ -803,8 +821,20 @@ export function CentralizedCombosTab({
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <p className="truncate text-sm font-bold text-foreground">
-                        {qty > 1 ? `${qty}× ` : ""}
-                        <span className="capitalize">{ct.presentationGroup}</span> + {ct.name}
+                        {ct.shortLabel?.trim() ? (
+                          <>
+                            <span>{ct.shortLabel.trim()}</span>
+                            <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                              ({qty > 1 ? `${qty}× ` : ""}
+                              <span className="capitalize">{ct.presentationGroup}</span> + {ct.name})
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            {qty > 1 ? `${qty}× ` : ""}
+                            <span className="capitalize">{ct.presentationGroup}</span> + {ct.name}
+                          </>
+                        )}
                       </p>
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${

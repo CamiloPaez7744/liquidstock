@@ -5,6 +5,7 @@ import {
   computeComboTemplatePrice,
   DEFAULT_BRANCH_FEATURE_FLAGS,
   explodePresentationSale,
+  formatComboDisplayLabel,
   generateUuidV7,
   type BranchFeatureFlags,
   type ComboFixedRecipeItem,
@@ -667,9 +668,8 @@ export async function registerStaffAccountsRoutes(app: FastifyInstance) {
         const catalogUnitPrice = comboTemplate
           ? computeComboTemplatePrice(comboTemplate, Number(pres.sale_price))
           : Number(pres.sale_price);
-        const comboBaseQty = Math.max(1, comboTemplate?.baseQuantity ?? 1);
         const effectivePresentationName = comboTemplate
-          ? `${comboBaseQty > 1 ? `${comboBaseQty}× ` : ""}${pres.name} + ${comboTemplate.shortLabel || comboTemplate.name}`
+          ? formatComboDisplayLabel(comboTemplate, pres.name)
           : pres.name;
         const effectiveProductKind: ProductKind = comboTemplate ? "combo" : pres.product_kind;
         const effectiveAllyId = comboTemplate?.allyId ?? pres.ally_id;

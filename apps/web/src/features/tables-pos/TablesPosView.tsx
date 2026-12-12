@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import {
   evaluatePresentationAvailability,
+  formatComboDisplayLabel,
   getMatchingComboTemplatesForPresentation,
   getQuickPromoOffersForPresentation,
   isAllyOpenAt,
@@ -1797,9 +1798,10 @@ export function TablesPosView({
                                                 Combo
                                               </span>
                                               <span className="truncate">
-                                                {baseQty > 1 ? `${baseQty}× ` : ""}
-                                                {presentation.shortLabel ?? presentation.name} +{" "}
-                                                {offer.template.shortLabel || offer.template.name}
+                                                {formatComboDisplayLabel(
+                                                  offer.template,
+                                                  presentation.shortLabel ?? presentation.name,
+                                                )}
                                               </span>
                                               {comboInCartQty > 0 && (
                                                 <span className="rounded-full bg-warning px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
@@ -1811,6 +1813,9 @@ export function TablesPosView({
                                               {!canSellCombo
                                                 ? offer.insufficientReason ?? "Agotado"
                                                 : [
+                                                    offer.template.shortLabel?.trim()
+                                                      ? `${baseQty > 1 ? `${baseQty}× ` : ""}${presentation.shortLabel ?? presentation.name} + ${offer.template.name}`
+                                                      : null,
                                                     `Descuenta ${product.name}`,
                                                     offer.allyName ? `Aliado: ${offer.allyName}` : null,
                                                     houseSummary ? `Casa: ${houseSummary}` : null,
@@ -1961,9 +1966,11 @@ export function TablesPosView({
                                               Combo
                                             </span>
                                             <span className="truncate">
-                                              {baseQty > 1 ? `${baseQty}× ` : ""}
-                                              {entry.presentation.shortLabel ?? entry.presentation.name} +{" "}
-                                              {offer.template.shortLabel || offer.template.name}
+                                              {formatComboDisplayLabel(
+                                                offer.template,
+                                                entry.presentation.shortLabel ??
+                                                  entry.presentation.name,
+                                              )}
                                             </span>
                                             {comboInCartQty > 0 && (
                                               <span className="rounded-full bg-warning px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
@@ -1975,6 +1982,9 @@ export function TablesPosView({
                                             {!canSellCombo
                                               ? offer.insufficientReason ?? "Agotado"
                                               : [
+                                                  offer.template.shortLabel?.trim()
+                                                    ? `${baseQty > 1 ? `${baseQty}× ` : ""}${entry.presentation.shortLabel ?? entry.presentation.name} + ${offer.template.name}`
+                                                    : null,
                                                   `Descuenta ${product.name}`,
                                                   offer.allyName ? `Aliado: ${offer.allyName}` : null,
                                                   houseSummary ? `Casa: ${houseSummary}` : null,
