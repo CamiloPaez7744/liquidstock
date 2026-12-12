@@ -19,6 +19,7 @@ import {
 import { verifySecret } from "../../../infrastructure/auth/crypto.js";
 import { db, type DbClient, withTransaction } from "../../../infrastructure/db/pool.js";
 import {
+  CloudinaryUploadError,
   isCloudinaryConfigured,
   uploadImageToCloudinary,
 } from "../../../infrastructure/media/cloudinary.js";
@@ -299,9 +300,15 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
         return { imageUrl: secureUrl, storage: "cloudinary" };
       } catch (err) {
         request.log.error({ err }, "Cloudinary upload failed");
+        const detail =
+          err instanceof CloudinaryUploadError
+            ? `Cloudinary (${err.httpStatus}): ${err.cloudinaryReason}`
+            : err instanceof Error && err.message
+              ? err.message.slice(0, 140)
+              : "Error de conexión con Cloudinary";
         return reply.status(502).send({
           error: "IMAGE_UPLOAD_FAILED",
-          message: "No se pudo subir la imagen a Cloudinary. Verifica las credenciales o intenta de nuevo.",
+          message: `No se pudo subir la imagen a Cloudinary. ${detail}`,
         });
       }
     }
