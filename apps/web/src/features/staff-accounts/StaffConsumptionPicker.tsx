@@ -5,13 +5,14 @@ import {
   computeComboTemplatePrice,
   explodePresentationSale,
   formatComboDisplayLabel,
+  getMatchingComboTemplatesForPresentation,
   type ComboTemplate,
   type ProductPresentation,
 } from "@liquistock/domain";
 import { apiFetch } from "../../infrastructure/api/api-client.js";
 import type { useLiquiStock } from "../../infrastructure/sync/useLiquiStock.js";
 import { useFeedback } from "../../shared/components/FeedbackProvider.js";
-import { formatCOP } from "../../shared/lib/format.js";
+import { formatCOP, getCurrentIsoDayAndTime } from "../../shared/lib/format.js";
 import { haptics } from "../../shared/lib/haptics.js";
 import {
   formatPricingPolicyLabel,
@@ -48,6 +49,11 @@ export function StaffConsumptionPicker({
     () => new Map(store.inventoryItems.map((i) => [i.id, i])),
     [store.inventoryItems],
   );
+  const alliesById = useMemo(
+    () => new Map(store.allies.map((a) => [a.id, a])),
+    [store.allies],
+  );
+  const { isoDay, hhmm, yyyymmdd } = getCurrentIsoDayAndTime(store.branch?.timezone);
 
   const estimateChargedPrice = (
     pres: ProductPresentation,
@@ -257,11 +263,18 @@ export function StaffConsumptionPicker({
             const presList = presentationsByProduct.get(product.id) ?? [];
             if (presList.length === 0) return null;
 
-            const matchingCombos = store.comboTemplates.filter(
-              (tpl) =>
-                tpl.isActive &&
-                ((tpl.scopeType === "category" && tpl.targetId === product.categoryId) ||
-                  (tpl.scopeType === "product" && tpl.targetId === product.id)),
+            const comboOffers = presList.flatMap((pres) =>
+              getMatchingComboTemplatesForPresentation({
+                product,
+                presentation: pres,
+                comboTemplates: store.comboTemplates,
+                alliesById,
+                inventoryById: invById,
+                isoDayOfWeek: isoDay,
+                currentTimeHHMM: hhmm,
+                currentDateYYYYMMDD: yyyymmdd,
+                autoHideClosedAllies: store.featureFlags.autoHideClosedAllies,
+              }).map((offer) => ({ basePres: pres, offer })),
             );
 
             return (
@@ -296,11 +309,8 @@ export function StaffConsumptionPicker({
                     );
                   })}
 
-                  {matchingCombos.map((tpl) => {
-                    const basePres = presList.find(
-                      (p) => p.presentationGroup === tpl.presentationGroup,
-                    );
-                    if (!basePres) return null;
+                  {comboOffers.map(({ basePres, offer }) => {
+                    const tpl = offer.template;
                     const price = estimateChargedPrice(basePres, product.productKind, tpl);
                     const key = `${basePres.id}:${tpl.id}`;
                     const busy = submittingKey === key;
@@ -308,11 +318,16 @@ export function StaffConsumptionPicker({
                       <button
                         key={key}
                         type="button"
-                        disabled={submittingKey !== null}
+                        disabled={submittingKey !== null || !offer.canFulfill}
                         onClick={() => void handleAdd(basePres, tpl)}
                         className="press-response flex items-center gap-1.5 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-left text-[11px] hover:border-accent disabled:opacity-50"
                       >
                         <Sparkles className="h-3 w-3 shrink-0 text-accent" />
+                        {(tpl.eventTag?.trim() || tpl.validFrom || tpl.validUntil) && (
+                          <span className="rounded bg-accent/20 px-1 py-0.5 text-[9px] font-bold text-accent">
+                            {tpl.eventTag?.trim() || "Evento"}
+                          </span>
+                        )}
                         <span className="font-semibold text-foreground">
                           {formatComboDisplayLabel(tpl, basePres.shortLabel ?? basePres.name)}
                         </span>

@@ -20,29 +20,33 @@ import {
   RefreshCw,
   Scale,
   Search,
+  Sparkles,
+  Store,
   Tag,
   Trash2,
   X,
 } from "lucide-react";
-import type { MenuProduct } from "@liquistock/domain";
+import type { InventoryItem, MenuProduct } from "@liquistock/domain";
 import { apiFetch } from "../../infrastructure/api/api-client.js";
 import type { useLiquiStock } from "../../infrastructure/sync/useLiquiStock.js";
 import { useFeedback } from "../../shared/components/FeedbackProvider.js";
 import { InventoryItemTypeIcon } from "../../shared/components/ProductTypeIcon.js";
-import { formatBaseQuantity, formatHumanStock } from "../../shared/lib/format.js";
+import { formatBaseQuantity, formatCOP, formatHumanStock } from "../../shared/lib/format.js";
 import { haptics } from "../../shared/lib/haptics.js";
+import { AlliesTab } from "./AlliesTab.js";
 import { CatalogPricesTab } from "./CatalogPricesTab.js";
 import { CentralizedCombosTab } from "./CentralizedCombosTab.js";
 import { ComposedRecipeModal } from "./ComposedRecipeModal.js";
 import { DeleteWithPasswordModal } from "./DeleteWithPasswordModal.js";
 import { EditInventoryItemModal } from "./EditInventoryItemModal.js";
 import { NewInventoryItemModal } from "./NewInventoryItemModal.js";
+import { PromotionsTab } from "./PromotionsTab.js";
 import { ReconcileStockModal } from "./ReconcileStockModal.js";
 
 type StoreType = ReturnType<typeof useLiquiStock>;
 type StockFilter = "all" | "low" | "seasonal" | "keg" | "ml" | "g" | "unit";
 type ViewMode = "list" | "cards";
-type StockTab = "inventory" | "catalog" | "combos";
+type StockTab = "inventory" | "catalog" | "combos" | "promos" | "allies";
 
 const EDITION_TAG_PRESETS = ["", "Temporada", "Edición Limitada", "Nueva", "Recomendada"] as const;
 
@@ -65,11 +69,15 @@ export function InventoryView({
   branchId,
   isAdmin,
   isBranchAdmin = false,
+  canViewPromosAndAllies = isBranchAdmin,
+  canEditPromosAndAllies = isBranchAdmin,
 }: {
   store: StoreType;
   branchId: string;
   isAdmin: boolean;
   isBranchAdmin?: boolean;
+  canViewPromosAndAllies?: boolean;
+  canEditPromosAndAllies?: boolean;
 }) {
   const { toast } = useFeedback();
   const [activeTab, setActiveTab] = useState<StockTab>("inventory");
@@ -93,6 +101,7 @@ export function InventoryView({
   const [selectedPresId, setSelectedPresId] = useState<string>("");
   const [units, setUnits] = useState("1");
   const [freeQuantity, setFreeQuantity] = useState("1");
+  const [unitCostInput, setUnitCostInput] = useState("0");
   const [cost, setCost] = useState("0");
   const [purchasePayStatus, setPurchasePayStatus] = useState<"paid" | "pending" | "partial" | "none">("paid");
   const [purchasePayMethodId, setPurchasePayMethodId] = useState("");
@@ -108,6 +117,11 @@ export function InventoryView({
   const [showAddFormat, setShowAddFormat] = useState(false);
   const [newFormatName, setNewFormatName] = useState("");
   const [newFormatFactor, setNewFormatFactor] = useState("30");
+
+  // Manual "Destapar a Barra" state
+  const [uncorkSourceId, setUncorkSourceId] = useState("");
+  const [uncorkUnits, setUncorkUnits] = useState("1");
+  const [uncorking, setUncorking] = useState(false);
 
   const loadLedger = useCallback(
     async (offset = 0, append = false) => {
@@ -210,6 +224,122 @@ export function InventoryView({
       return true;
     });
   }, [baseItems, search, filter, linkedProductsByItemId]);
+
+  const menuProductsById = useMemo(
+    () => new Map(store.menuProducts.map((p) => [p.id, p])),
+    [store.menuProducts],
+  );
+
+  // Group multi-container sub-stocks under their master POS product so "Aguardiente Antioqueño" renders as 1 block
+  const groupedDisplayEntries = useMemo(() => {
+    const entries: Array<
+      | { kind: "single"; item: InventoryItem }
+      | { kind: "group"; parentProductId: string; productName: string; items: InventoryItem[] }
+    > = [];
+    const byParent = new Map<string, InventoryItem[]>();
+    for (const item of filteredItems) {
+      if (item.parentProductId) {
+        const list = byParent.get(item.parentProductId) ?? [];
+        list.push(item);
+        byParent.set(item.parentProductId, list);
+      }
+    }
+    const emittedParents = new Set<string>();
+    for (const item of filteredItems) {
+      if (item.parentProductId) {
+        if (emittedParents.has(item.parentProductId)) continue;
+        emittedParents.add(item.parentProductId);
+        const groupItems = [...(byParent.get(item.parentProductId) ?? [])].sort((a, b) => {
+          // Sealed unit containers first (sorted by volume), open ml bar pool last
+          if (a.baseUnit !== b.baseUnit) return a.baseUnit === "unit" ? -1 : 1;
+          return (a.containerVolumeBase ?? 0) - (b.containerVolumeBase ?? 0);
+        });
+        if (groupItems.length >= 2) {
+          const prodName =
+            menuProductsById.get(item.parentProductId)?.name ??
+            item.name.split(" · ")[0] ??
+            item.name;
+          entries.push({
+            kind: "group",
+            parentProductId: item.parentProductId,
+            productName: prodName,
+            items: groupItems,
+          });
+          continue;
+        }
+      }
+      entries.push({ kind: "single", item });
+    }
+    return entries;
+  }, [filteredItems, menuProductsById]);
+
+  const handleUncork = async (sourceId: string, targetOpenId: string, qty: number) => {
+    if (uncorking || !sourceId || !targetOpenId || qty <= 0) return;
+    setUncorking(true);
+    try {
+      const res = await apiFetch<{
+        sourceName: string;
+        unitsOpened: number;
+        volumeAddedBase: number;
+      }>(`/api/v1/branches/${branchId}/inventory/uncork`, {
+        method: "POST",
+        body: JSON.stringify({
+          sourceItemId: sourceId,
+          targetOpenItemId: targetOpenId,
+          units: qty,
+        }),
+      });
+      haptics.success();
+      setUncorkUnits("1");
+      await Promise.all([store.refresh(), loadLedger(0, false)]);
+      toast({
+        kind: "success",
+        title: "Envase destapado para barra",
+        description: `-${res.unitsOpened}× ${res.sourceName} → +${res.volumeAddedBase} ml en Barra / Abierto`,
+      });
+    } catch (err) {
+      haptics.blocked();
+      toast({
+        kind: "error",
+        title: "No se pudo destapar",
+        description: err instanceof Error ? err.message : "Error de conexión",
+      });
+    } finally {
+      setUncorking(false);
+    }
+  };
+
+  const handleToggleAutoUncork = async (openPool: InventoryItem, nextVal: boolean, preferredSrcId?: string | null) => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await apiFetch(`/api/v1/branches/${branchId}/inventory/items/${openPool.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          autoUncork: nextVal,
+          ...(preferredSrcId !== undefined ? { uncorkSourceItemId: preferredSrcId } : {}),
+        }),
+      });
+      haptics.success();
+      await store.refresh();
+      toast({
+        kind: "success",
+        title: nextVal ? "Auto-destape activado" : "Solo destape manual",
+        description: nextVal
+          ? "Al vender shots sin saldo abierto, se destapa automáticamente 1 envase sellado."
+          : "Los shots requerirán destapar manualmente un envase desde Stock.",
+      });
+    } catch (err) {
+      haptics.blocked();
+      toast({
+        kind: "error",
+        title: "No se pudo actualizar",
+        description: err instanceof Error ? err.message : "Error de conexión",
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleUpdateLinkedProduct = async (
     product: MenuProduct,
@@ -490,20 +620,59 @@ export function InventoryView({
       : Math.max(0, (activePres?.factorToBase ?? 1) * (Number(units) || 0))
     : 0;
 
+  const resolveDefaultUnitCost = useCallback(
+    (
+      item: InventoryItem | undefined,
+      pres: { factorToBase: number; lastPurchaseCost?: number | null } | null,
+      freeMode: boolean,
+    ): number => {
+      if (!item) return 0;
+      if (!freeMode && pres) {
+        if (pres.lastPurchaseCost && pres.lastPurchaseCost > 0) {
+          return Math.round(pres.lastPurchaseCost * 100) / 100;
+        }
+        if (item.avgUnitCostBase > 0) {
+          return Math.round(item.avgUnitCostBase * pres.factorToBase);
+        }
+        return 0;
+      }
+      return item.avgUnitCostBase > 0 ? Math.round(item.avgUnitCostBase * 100) / 100 : 0;
+    },
+    [],
+  );
+
+  // Sync default unit & total cost when initial item hydrates or changes without manual click
+  useEffect(() => {
+    if (!activeItem) return;
+    if (selectedItemId && selectedItemId !== activeItem.id) return;
+    const defaultUnit = resolveDefaultUnitCost(activeItem, activePres, isFreePurchase);
+    const qty = isFreePurchase ? Number(freeQuantity) || 0 : Number(units) || 0;
+    setUnitCostInput(defaultUnit > 0 ? String(defaultUnit) : "0");
+    setCost(defaultUnit > 0 && qty > 0 ? String(Math.round(defaultUnit * qty)) : "0");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeItem?.id]);
+
   const selectInventoryItem = (itemId: string, openMobileSheet: boolean) => {
     haptics.tap();
     setSelectedItemId(itemId);
     setShowAddFormat(false);
+    setUnits("1");
+    setFreeQuantity("1");
+    const targetItem = store.inventoryItems.find((i) => i.id === itemId);
     const formats = store.purchasePresentations
       .filter((p) => p.inventoryItemId === itemId)
       .sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || b.factorToBase - a.factorToBase);
-    const defPres = formats[0];
+    const defPres = formats[0] ?? null;
     if (defPres) {
       setSelectedPresId(defPres.id);
-      setCost(defPres.lastPurchaseCost ? String(defPres.lastPurchaseCost) : "0");
+      const uCost = resolveDefaultUnitCost(targetItem, defPres, false);
+      setUnitCostInput(String(uCost));
+      setCost(String(Math.round(uCost)));
     } else {
       setSelectedPresId("__free__");
-      setCost("0");
+      const uCost = resolveDefaultUnitCost(targetItem, null, true);
+      setUnitCostInput(String(uCost));
+      setCost(String(Math.round(uCost)));
     }
     if (openMobileSheet) {
       setMobileDetailOpen(true);
@@ -745,6 +914,152 @@ export function InventoryView({
           </div>
         </div>
 
+        {/* Navegación entre envases hermanos + Destape a Barra (Modo Híbrido) */}
+        {activeItem.parentProductId &&
+          (() => {
+            const siblings = store.inventoryItems
+              .filter((i) => i.parentProductId === activeItem.parentProductId)
+              .sort((a, b) => {
+                if (a.baseUnit !== b.baseUnit) return a.baseUnit === "unit" ? -1 : 1;
+                return (a.containerVolumeBase ?? 0) - (b.containerVolumeBase ?? 0);
+              });
+            if (siblings.length < 2) return null;
+            const sealedSources = siblings.filter(
+              (s) => s.baseUnit === "unit" && (s.containerVolumeBase ?? 0) > 0,
+            );
+            const openBarPool = siblings.find((s) => s.baseUnit === "ml") ?? null;
+            const effectiveUncorkSrcId =
+              sealedSources.some((s) => s.id === uncorkSourceId)
+                ? uncorkSourceId
+                : (sealedSources.find((s) => s.id === openBarPool?.uncorkSourceItemId)?.id ??
+                  sealedSources.find((s) => s.currentStockBase >= 1)?.id ??
+                  sealedSources[0]?.id ??
+                  "");
+            const selectedUncorkSrc = sealedSources.find((s) => s.id === effectiveUncorkSrcId);
+            const masterName =
+              menuProductsById.get(activeItem.parentProductId)?.name ??
+              activeItem.name.split(" · ")[0];
+
+            return (
+              <div className="solid-card space-y-3 rounded-2xl border-warning/30 p-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Layers className="h-4 w-4 text-warning" />
+                    <h3 className="font-display text-sm font-bold text-foreground">
+                      Envases de {masterName}
+                    </h3>
+                  </div>
+                  <span className="text-[10px] text-muted-foreground">
+                    Stock independiente por presentación
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {siblings.map((sib) => {
+                    const isCurr = sib.id === activeItem.id;
+                    return (
+                      <button
+                        key={sib.id}
+                        type="button"
+                        onClick={() => selectInventoryItem(sib.id, inMobileSheet)}
+                        className={`press-response flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold transition ${
+                          isCurr
+                            ? "border-primary bg-primary/20 text-primary"
+                            : "border-white/10 bg-background/70 text-foreground hover:border-white/25"
+                        }`}
+                      >
+                        <span>{sib.containerLabel ?? sib.name}</span>
+                        <span
+                          className={`tabular-nums ${
+                            sib.currentStockBase <= 0 ? "text-destructive" : "text-success"
+                          }`}
+                        >
+                          {formatBaseQuantity(sib.currentStockBase, sib.baseUnit)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {openBarPool && sealedSources.length > 0 && (
+                  <div className="space-y-2.5 rounded-xl border border-accent/25 bg-accent/5 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="flex items-center gap-1.5 font-bold text-accent">
+                        <Sparkles className="h-3.5 w-3.5" />
+                        Destapar envase sellado para Barra / Shots
+                      </p>
+                      {isBranchAdmin && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() =>
+                            void handleToggleAutoUncork(openBarPool, !openBarPool.autoUncork)
+                          }
+                          className={`press-response rounded-lg px-2 py-1 text-[10px] font-bold ${
+                            openBarPool.autoUncork
+                              ? "bg-success/20 text-success"
+                              : "bg-secondary text-muted-foreground"
+                          }`}
+                        >
+                          Auto-destape: {openBarPool.autoUncork ? "ON" : "OFF"}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={effectiveUncorkSrcId}
+                        onChange={(e) => setUncorkSourceId(e.target.value)}
+                        className="min-w-44 flex-1 rounded-xl border border-white/15 bg-background px-2.5 py-2 text-xs"
+                      >
+                        {sealedSources.map((src) => (
+                          <option key={src.id} value={src.id}>
+                            {src.containerLabel ?? src.name} ({src.containerVolumeBase}ml · quedan{" "}
+                            {src.currentStockBase} und)
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="number"
+                        min={1}
+                        max={Math.max(1, Math.floor(selectedUncorkSrc?.currentStockBase ?? 1))}
+                        value={uncorkUnits}
+                        onChange={(e) => setUncorkUnits(e.target.value)}
+                        className="w-16 rounded-xl border border-white/15 bg-background px-2.5 py-2 text-center text-xs font-bold tabular-nums"
+                      />
+                      <button
+                        type="button"
+                        disabled={
+                          uncorking ||
+                          !selectedUncorkSrc ||
+                          selectedUncorkSrc.currentStockBase < (Number(uncorkUnits) || 1)
+                        }
+                        onClick={() =>
+                          void handleUncork(
+                            effectiveUncorkSrcId,
+                            openBarPool.id,
+                            Math.max(1, Math.trunc(Number(uncorkUnits) || 1)),
+                          )
+                        }
+                        className="press-response rounded-xl bg-accent px-3.5 py-2 text-xs font-bold text-primary-foreground disabled:opacity-45"
+                      >
+                        {uncorking ? "Destapando..." : "Destapar ahora"}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      Descuenta envases sellados y suma{" "}
+                      <strong className="text-foreground tabular-nums">
+                        +{Math.round((Number(uncorkUnits) || 1) * (selectedUncorkSrc?.containerVolumeBase ?? 0))} ml
+                      </strong>{" "}
+                      a <strong>Barra / Abierto</strong> (saldo actual:{" "}
+                      {formatBaseQuantity(openBarPool.currentStockBase, "ml")}).
+                    </p>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
         {/* Control rápido de visibilidad en POS y etiqueta Temporada / Edición Limitada */}
         {(() => {
           const linkedProducts = linkedProductsByItemId.get(activeItem.id) ?? [];
@@ -964,6 +1279,7 @@ export function InventoryView({
             <div className="flex flex-wrap gap-1.5">
               {itemPresentations.map((p) => {
                 const selected = !isFreePurchase && activePres?.id === p.id;
+                const formatUnitCost = resolveDefaultUnitCost(activeItem, p, false);
                 return (
                   <button
                     key={p.id}
@@ -971,7 +1287,9 @@ export function InventoryView({
                     onClick={() => {
                       haptics.tap();
                       setSelectedPresId(p.id);
-                      if (p.lastPurchaseCost) setCost(String(p.lastPurchaseCost));
+                      const qty = Math.max(0, Number(units) || 1);
+                      setUnitCostInput(String(formatUnitCost));
+                      setCost(String(Math.round(formatUnitCost * qty)));
                     }}
                     className={`press-response rounded-xl border px-3 py-2 text-xs font-bold tabular-nums ${
                       selected
@@ -981,7 +1299,8 @@ export function InventoryView({
                   >
                     {p.name}{" "}
                     <span className="font-normal text-muted-foreground">
-                      (+{formatBaseQuantity(p.factorToBase, activeItem.baseUnit)})
+                      (+{formatBaseQuantity(p.factorToBase, activeItem.baseUnit)}
+                      {formatUnitCost > 0 ? ` · ${formatCOP(formatUnitCost)}` : ""})
                     </span>
                   </button>
                 );
@@ -991,6 +1310,10 @@ export function InventoryView({
                 onClick={() => {
                   haptics.tap();
                   setSelectedPresId("__free__");
+                  const uCost = resolveDefaultUnitCost(activeItem, null, true);
+                  const qty = Math.max(0, Number(freeQuantity) || 1);
+                  setUnitCostInput(String(uCost));
+                  setCost(String(Math.round(uCost * qty)));
                 }}
                 className={`press-response rounded-xl border px-3 py-2 text-xs font-bold ${
                   isFreePurchase
@@ -1003,7 +1326,7 @@ export function InventoryView({
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-3">
             <div>
               <label className="mb-1 block text-xs text-muted-foreground">
                 {isFreePurchase
@@ -1016,7 +1339,13 @@ export function InventoryView({
                   min={0.1}
                   step="any"
                   value={freeQuantity}
-                  onChange={(e) => setFreeQuantity(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setFreeQuantity(nextVal);
+                    const qty = Number(nextVal) || 0;
+                    const uCost = Number(unitCostInput) || 0;
+                    if (uCost > 0) setCost(String(Math.round(qty * uCost)));
+                  }}
                   className="w-full rounded-xl border border-white/15 bg-background px-3 py-2.5 text-sm font-bold tabular-nums"
                 />
               ) : (
@@ -1025,21 +1354,55 @@ export function InventoryView({
                   min={0.5}
                   step="0.5"
                   value={units}
-                  onChange={(e) => setUnits(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setUnits(nextVal);
+                    const qty = Number(nextVal) || 0;
+                    const uCost = Number(unitCostInput) || 0;
+                    if (uCost > 0) setCost(String(Math.round(qty * uCost)));
+                  }}
                   className="w-full rounded-xl border border-white/15 bg-background px-3 py-2.5 text-sm font-bold tabular-nums"
                 />
               )}
             </div>
             <div>
               <label className="mb-1 block text-xs text-muted-foreground">
-                Costo total factura (COP)
+                {isFreePurchase
+                  ? `Valor por 1 ${activeItem.baseUnit} (COP)`
+                  : `Valor c/u (${activePres?.name ?? "und"})`}
+              </label>
+              <input
+                type="number"
+                min={0}
+                step="any"
+                value={unitCostInput}
+                onChange={(e) => {
+                  const nextU = e.target.value;
+                  setUnitCostInput(nextU);
+                  const qty = isFreePurchase ? Number(freeQuantity) || 0 : Number(units) || 0;
+                  setCost(String(Math.round((Number(nextU) || 0) * qty)));
+                }}
+                className="w-full rounded-xl border border-white/15 bg-background px-3 py-2.5 text-sm tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-muted-foreground">
+                Total compra (auto, editable)
               </label>
               <input
                 type="number"
                 min={0}
                 value={cost}
-                onChange={(e) => setCost(e.target.value)}
-                className="w-full rounded-xl border border-white/15 bg-background px-3 py-2.5 text-sm tabular-nums"
+                onChange={(e) => {
+                  const nextTotal = e.target.value;
+                  setCost(nextTotal);
+                  const qty = isFreePurchase ? Number(freeQuantity) || 0 : Number(units) || 0;
+                  if (qty > 0) {
+                    const derivedUnit = Math.round(((Number(nextTotal) || 0) / qty) * 100) / 100;
+                    setUnitCostInput(String(derivedUnit));
+                  }
+                }}
+                className="w-full rounded-xl border border-primary/35 bg-background px-3 py-2.5 text-sm font-bold tabular-nums text-primary"
               />
             </div>
           </div>
@@ -1195,21 +1558,39 @@ export function InventoryView({
       (p) => p.productKind === "combo" || p.productKind === "third_party_ally",
     ).length;
 
+  const stockTabs = [
+    { id: "inventory" as const, label: "Inventario", icon: Package, count: store.inventoryItems.length },
+    { id: "catalog" as const, label: "Carta y Precios", icon: ImagePlus, count: store.menuProducts.length },
+    { id: "combos" as const, label: "Combos", icon: Layers, count: totalCombosCount },
+    ...(canViewPromosAndAllies
+      ? [
+          {
+            id: "promos" as const,
+            label: "Promociones",
+            icon: Sparkles,
+            count: store.promotionRules.filter((r) => r.isActive).length,
+          },
+          {
+            id: "allies" as const,
+            label: "Aliados",
+            icon: Store,
+            count: store.allies.length,
+          },
+        ]
+      : []),
+  ];
+
+  const effectiveTab: StockTab = stockTabs.some((t) => t.id === activeTab) ? activeTab : "inventory";
+
   return (
     <div className="space-y-4">
-      {/* Cabecera unificada con 3 tabs: Inventario | Carta y Precios | Combos */}
+      {/* Cabecera unificada: Inventario | Carta y Precios | Combos | Promociones | Aliados */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="font-display text-lg font-bold">Stock y Carta</h2>
-          <div className="flex rounded-2xl border border-white/10 bg-secondary/60 p-1">
-            {(
-              [
-                { id: "inventory", label: "Inventario", icon: Package, count: store.inventoryItems.length },
-                { id: "catalog", label: "Carta y Precios", icon: ImagePlus, count: store.menuProducts.length },
-                { id: "combos", label: "Combos", icon: Layers, count: totalCombosCount },
-              ] as const
-            ).map(({ id, label, icon: TabIcon, count }) => {
-              const active = activeTab === id;
+          <div className="flex flex-wrap rounded-2xl border border-white/10 bg-secondary/60 p-1">
+            {stockTabs.map(({ id, label, icon: TabIcon, count }) => {
+              const active = effectiveTab === id;
               return (
                 <button
                   key={id}
@@ -1240,7 +1621,7 @@ export function InventoryView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {activeTab === "inventory" && (
+          {effectiveTab === "inventory" && (
             <>
               <button
                 type="button"
@@ -1277,10 +1658,14 @@ export function InventoryView({
         </div>
       </div>
 
-      {activeTab === "catalog" ? (
+      {effectiveTab === "catalog" ? (
         <CatalogPricesTab store={store} branchId={branchId} isBranchAdmin={isBranchAdmin} />
-      ) : activeTab === "combos" ? (
+      ) : effectiveTab === "combos" ? (
         <CentralizedCombosTab store={store} branchId={branchId} />
+      ) : effectiveTab === "promos" && canViewPromosAndAllies ? (
+        <PromotionsTab store={store} branchId={branchId} canEdit={canEditPromosAndAllies} />
+      ) : effectiveTab === "allies" && canViewPromosAndAllies ? (
+        <AlliesTab store={store} branchId={branchId} canEdit={canEditPromosAndAllies} />
       ) : (
         <>
       {store.inventoryItems.length === 0 ? (
@@ -1332,7 +1717,111 @@ export function InventoryView({
                 </div>
               ) : viewMode === "list" ? (
                 <div className="solid-card divide-y divide-white/10 overflow-hidden rounded-2xl">
-                  {filteredItems.map((item) => {
+                  {groupedDisplayEntries.map((entry) => {
+                    if (entry.kind === "group") {
+                      const groupSelected = entry.items.some((i) => i.id === activeItem?.id);
+                      const firstLinked = linkedProductsByItemId.get(entry.items[0]!.id) ?? [];
+                      const firstEditionTag = firstLinked.find((p) => p.editionTag)?.editionTag ?? null;
+                      const allHiddenInPos =
+                        firstLinked.length > 0 && firstLinked.every((p) => !p.isAvailable);
+                      return (
+                        <div
+                          key={`grp:${entry.parentProductId}`}
+                          className={groupSelected ? "bg-primary/[0.04]" : ""}
+                        >
+                          <div className="flex items-center justify-between gap-2 bg-white/[0.02] px-4 py-2.5">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <Layers className="h-4 w-4 shrink-0 text-warning" />
+                              <p className="truncate font-display text-sm font-bold text-foreground">
+                                {entry.productName}
+                              </p>
+                              <span className="shrink-0 rounded-full bg-warning/15 px-2 py-0.5 text-[10px] font-bold text-warning">
+                                {entry.items.length} envases
+                              </span>
+                              {firstEditionTag && (
+                                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-accent/20 px-1.5 py-0.5 text-[9px] font-bold text-accent">
+                                  <Tag className="h-2.5 w-2.5" />
+                                  {firstEditionTag}
+                                </span>
+                              )}
+                              {allHiddenInPos && (
+                                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-secondary px-1.5 py-0.5 text-[9px] font-bold text-muted-foreground">
+                                  <EyeOff className="h-2.5 w-2.5" />
+                                  Oculto POS
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="divide-y divide-white/5 pl-4">
+                            {entry.items.map((item) => {
+                              const formats = store.purchasePresentations.filter(
+                                (p) => p.inventoryItemId === item.id,
+                              );
+                              const isSelected = activeItem?.id === item.id;
+                              const isDepleted = item.currentStockBase <= 0;
+                              const isLow = item.currentStockBase <= item.minStockBase;
+                              return (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  onClick={() => selectInventoryItem(item.id, true)}
+                                  className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition ${
+                                    isSelected
+                                      ? "bg-primary/12 ring-1 ring-inset ring-primary/45"
+                                      : "hover:bg-white/[0.03]"
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <p className="truncate text-xs font-bold text-foreground">
+                                        {item.containerLabel ?? item.name}
+                                      </p>
+                                      {item.baseUnit === "ml" && item.autoUncork && (
+                                        <span className="rounded-full bg-accent/15 px-1.5 py-0.5 text-[9px] font-bold text-accent">
+                                          Auto-destape
+                                        </span>
+                                      )}
+                                      {isDepleted && !(item.baseUnit === "ml" && item.autoUncork) ? (
+                                        <span className="shrink-0 rounded-full bg-destructive/20 px-1.5 py-0.5 text-[9px] font-bold text-destructive">
+                                          Agotado
+                                        </span>
+                                      ) : isLow && !(item.baseUnit === "ml" && item.autoUncork) ? (
+                                        <span className="shrink-0 rounded-full bg-warning/20 px-1.5 py-0.5 text-[9px] font-bold text-warning">
+                                          Bajo
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <p className="text-[10px] text-muted-foreground">
+                                      {item.containerVolumeBase
+                                        ? `${item.containerVolumeBase} ml/envase · `
+                                        : ""}
+                                      Mín: {formatBaseQuantity(item.minStockBase, item.baseUnit)}
+                                      {formats.length > 0 ? ` · ${formats.length} fmt` : ""}
+                                    </p>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-2 tabular-nums">
+                                    <p
+                                      className={`text-xs font-bold ${
+                                        isDepleted
+                                          ? "text-destructive"
+                                          : isLow
+                                            ? "text-warning"
+                                            : "text-primary"
+                                      }`}
+                                    >
+                                      {formatBaseQuantity(item.currentStockBase, item.baseUnit)}
+                                    </p>
+                                    <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const item = entry.item;
                     const formats = store.purchasePresentations.filter(
                       (p) => p.inventoryItemId === item.id,
                     );
@@ -1428,7 +1917,66 @@ export function InventoryView({
                 </div>
               ) : (
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {filteredItems.map((item) => {
+                  {groupedDisplayEntries.map((entry) => {
+                    if (entry.kind === "group") {
+                      const groupSelected = entry.items.some((i) => i.id === activeItem?.id);
+                      return (
+                        <div
+                          key={`grp-card:${entry.parentProductId}`}
+                          className={`solid-card space-y-2.5 rounded-2xl p-4 transition ${
+                            groupSelected ? "ring-2 ring-primary" : ""
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <Layers className="h-4 w-4 shrink-0 text-warning" />
+                              <h3 className="truncate font-display text-sm font-bold">
+                                {entry.productName}
+                              </h3>
+                            </div>
+                            <span className="shrink-0 rounded-full bg-warning/15 px-2 py-0.5 text-[10px] font-bold text-warning">
+                              {entry.items.length} envases
+                            </span>
+                          </div>
+                          <div className="space-y-1.5">
+                            {entry.items.map((sub) => {
+                              const isSel = activeItem?.id === sub.id;
+                              const depleted = sub.currentStockBase <= 0;
+                              const low = sub.currentStockBase <= sub.minStockBase;
+                              return (
+                                <button
+                                  key={sub.id}
+                                  type="button"
+                                  onClick={() => selectInventoryItem(sub.id, true)}
+                                  className={`flex w-full items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left text-xs transition ${
+                                    isSel
+                                      ? "border-primary bg-primary/15"
+                                      : "border-white/10 bg-background/60 hover:border-white/25"
+                                  }`}
+                                >
+                                  <span className="truncate font-semibold text-foreground">
+                                    {sub.containerLabel ?? sub.name}
+                                    {sub.baseUnit === "ml" && sub.autoUncork ? " · Auto" : ""}
+                                  </span>
+                                  <span
+                                    className={`shrink-0 font-bold tabular-nums ${
+                                      depleted
+                                        ? "text-destructive"
+                                        : low
+                                          ? "text-warning"
+                                          : "text-primary"
+                                    }`}
+                                  >
+                                    {formatBaseQuantity(sub.currentStockBase, sub.baseUnit)}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    }
+                    const item = entry.item;
                     const formats = store.purchasePresentations.filter(
                       (p) => p.inventoryItemId === item.id,
                     );
@@ -1705,6 +2253,7 @@ export function InventoryView({
           branchId={branchId}
           userId={store.activeUserId}
           categories={store.categories}
+          inventoryItems={store.inventoryItems}
           treasuryAccounts={
             store.treasuryAccounts.length > 0 ? store.treasuryAccounts : store.paymentMethods
           }

@@ -29,6 +29,65 @@ export interface KpiResponse {
     ticketsPct: number | null;
     foamPct: number | null;
   };
+  profitability?: {
+    grossSales: number;
+    netSales: number;
+    inventoryCogs: number;
+    allyCogs: number;
+    totalCogs: number;
+    grossProfit: number;
+    grossMarginPct: number | null;
+    operatingExpenses: number;
+    directOperationalLosses: number;
+    netProfit: number;
+    netMarginPct: number | null;
+    roiPct: number | null;
+    breakEvenSales: number | null;
+    breakEvenCoveragePct: number | null;
+    avgTicket: number;
+    avgUnitsPerTicket: number;
+  };
+  lossRadar?: {
+    foamLossCost: number;
+    wasteCost: number;
+    shrinkageCost: number;
+    discountsAmount: number;
+    voidCount: number;
+    voidAmount: number;
+    cashShortageTotal: number;
+    netCashDiscrepancy: number;
+    shortageShiftsCount: number;
+    staffAbsorbedCost: number;
+    totalLeakageAmount: number;
+    leakagePctOfGrossSales: number;
+  };
+  productMargins?: Array<{
+    productId: string;
+    productName: string;
+    unitsSold: number;
+    revenue: number;
+    cost: number;
+    profit: number;
+    marginPct: number;
+  }>;
+  salesByWeekday?: Array<{
+    isoDay: number;
+    label: string;
+    netSales: number;
+    tickets: number;
+  }>;
+  inventoryCapital?: {
+    totalInventoryValue: number;
+    idleItemsCount: number;
+    idleInventoryValue: number;
+    idleItems: Array<{
+      id: string;
+      name: string;
+      baseUnit: "ml" | "g" | "unit";
+      currentStockBase: number;
+      stockValue: number;
+    }>;
+  };
   evolution: Array<{
     bucket: string;
     label: string;

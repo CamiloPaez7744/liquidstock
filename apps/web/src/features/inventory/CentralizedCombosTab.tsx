@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import {
+  Calendar,
   ChefHat,
+  Clock,
   Eye,
   EyeOff,
   Layers,
@@ -11,11 +13,14 @@ import {
   X,
 } from "lucide-react";
 import {
+  comboTemplateMatchesPresentation,
   formatComboDisplayLabel,
   isAllyOpenAt,
+  isComboTemplateScheduledAt,
   type ComboTemplate,
   type DisplayUnit,
   type PresentationGroup,
+  type ProductPresentation,
 } from "@liquistock/domain";
 import { apiFetch } from "../../infrastructure/api/api-client.js";
 import type { useLiquiStock } from "../../infrastructure/sync/useLiquiStock.js";
@@ -33,19 +38,92 @@ interface HouseIngredientDraft {
   displayUnit: DisplayUnit;
 }
 
-const PRES_GROUPS: Array<{ id: PresentationGroup; label: string }> = [
-  { id: "vaso", label: "Vaso (ej. 330ml)" },
-  { id: "pinta", label: "Pinta (ej. 500ml)" },
-  { id: "jarra", label: "Jarra" },
-  { id: "jirafa", label: "Jirafa" },
-  { id: "botella", label: "Botella" },
-  { id: "lata", label: "Lata" },
-  { id: "shot", label: "Shot" },
-  { id: "trago", label: "Trago" },
-  { id: "coctel", label: "Cóctel" },
-  { id: "comida", label: "Comida" },
-  { id: "otro", label: "Otro" },
+const PRES_GROUP_LABELS: Record<PresentationGroup, string> = {
+  vaso: "Vaso",
+  pinta: "Pinta",
+  jarra: "Jarra",
+  jirafa: "Jirafa",
+  botella: "Botella",
+  lata: "Lata",
+  shot: "Shot",
+  trago: "Trago",
+  coctel: "Cóctel",
+  combo: "Combo",
+  comida: "Comida",
+  otro: "Otro",
+};
+
+const WEEK_DAYS = [
+  { id: 1, label: "L" },
+  { id: 2, label: "M" },
+  { id: 3, label: "X" },
+  { id: 4, label: "J" },
+  { id: 5, label: "V" },
+  { id: 6, label: "S" },
+  { id: 7, label: "D" },
 ];
+
+interface DeduplicatedPresentationOption {
+  key: string;
+  name: string;
+  group: PresentationGroup;
+  productCount: number;
+}
+
+function deduplicatePresentationsByName(
+  presentations: readonly ProductPresentation[],
+  allowedProductIds?: ReadonlySet<string>,
+): DeduplicatedPresentationOption[] {
+  const map = new Map<
+    string,
+    { name: string; group: PresentationGroup; productIds: Set<string> }
+  >();
+  for (const pr of presentations) {
+    if (allowedProductIds && !allowedProductIds.has(pr.menuProductId)) continue;
+    const trimmed = pr.name.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    const existing = map.get(key);
+    if (existing) {
+      existing.productIds.add(pr.menuProductId);
+    } else {
+      map.set(key, {
+        name: trimmed,
+        group: pr.presentationGroup,
+        productIds: new Set([pr.menuProductId]),
+      });
+    }
+  }
+  return Array.from(map.entries())
+    .map(([key, v]) => ({
+      key,
+      name: v.name,
+      group: v.group,
+      productCount: v.productIds.size,
+    }))
+    .sort((a, b) => b.productCount - a.productCount || a.name.localeCompare(b.name, "es"));
+}
+
+function shiftDateYYYYMMDD(yyyymmdd: string, deltaDays: number): string {
+  const [y, m, d] = yyyymmdd.split("-").map(Number);
+  if (!y || !m || !d) return yyyymmdd;
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
+function hasEventSchedule(tpl: ComboTemplate): boolean {
+  return Boolean(
+    tpl.eventTag?.trim() ||
+      tpl.validFrom ||
+      tpl.validUntil ||
+      tpl.startTime ||
+      tpl.endTime ||
+      (tpl.daysOfWeek && tpl.daysOfWeek.length > 0 && tpl.daysOfWeek.length < 7),
+  );
+}
 
 export function CentralizedCombosTab({
   store,
@@ -65,6 +143,7 @@ export function CentralizedCombosTab({
   const [scopeType, setScopeType] = useState<"category" | "product">("category");
   const [targetId, setTargetId] = useState("");
   const [presGroup, setPresGroup] = useState<PresentationGroup>("vaso");
+  const [presentationName, setPresentationName] = useState<string | null>(null);
   const [baseQuantity, setBaseQuantity] = useState("1");
 
   // Part 2: Fixed companion (Third-party ally [default], House stock item, or Both)
@@ -78,6 +157,15 @@ export function CentralizedCombosTab({
   // Part 3: Pricing
   const [pricingMode, setPricingMode] = useState<"fixed_price" | "add_on_price">("fixed_price");
   const [priceValue, setPriceValue] = useState("22000");
+
+  // Part 4: Optional temporary / event schedule
+  const [scheduleMode, setScheduleMode] = useState<"permanent" | "event">("permanent");
+  const [eventTag, setEventTag] = useState("");
+  const [validFrom, setValidFrom] = useState("");
+  const [validUntil, setValidUntil] = useState("");
+  const [daysOfWeek, setDaysOfWeek] = useState<number[]>([1, 2, 3, 4, 5, 6, 7]);
+  const [startTime, setStartTime] = useState("");
+  const [endTime, setEndTime] = useState("");
 
   const standaloneProducts = useMemo(
     () =>
@@ -93,11 +181,29 @@ export function CentralizedCombosTab({
     return item.baseUnit === "ml" ? "ml" : item.baseUnit === "g" ? "g" : "unit";
   };
 
+  const pickDefaultPresentationForTarget = (sType: "category" | "product", tId: string) => {
+    const scopeProdIds = new Set(
+      store.menuProducts
+        .filter((p) => (sType === "category" ? p.categoryId === tId : p.id === tId))
+        .map((p) => p.id),
+    );
+    const inTarget = deduplicatePresentationsByName(store.presentations, scopeProdIds);
+    const pick = inTarget[0] ?? deduplicatePresentationsByName(store.presentations)[0] ?? null;
+    if (pick) {
+      setPresentationName(pick.name);
+      setPresGroup(pick.group);
+    } else {
+      setPresentationName(null);
+      setPresGroup("vaso");
+    }
+  };
+
   const resetBuilder = () => {
+    const firstCatId = store.categories[0]?.id ?? "";
     setEditingTemplateId(null);
     setScopeType("category");
-    setTargetId(store.categories[0]?.id ?? "");
-    setPresGroup("vaso");
+    setTargetId(firstCatId);
+    pickDefaultPresentationForTarget("category", firstCatId);
     setBaseQuantity("1");
     setCompanionType(store.allies.length > 0 ? "ally" : "house");
     setComboName("");
@@ -117,6 +223,13 @@ export function CentralizedCombosTab({
     );
     setPricingMode("fixed_price");
     setPriceValue("22000");
+    setScheduleMode("permanent");
+    setEventTag("");
+    setValidFrom("");
+    setValidUntil("");
+    setDaysOfWeek([1, 2, 3, 4, 5, 6, 7]);
+    setStartTime("");
+    setEndTime("");
   };
 
   const openNewBuilder = () => {
@@ -131,6 +244,7 @@ export function CentralizedCombosTab({
     setScopeType(tpl.scopeType);
     setTargetId(tpl.targetId);
     setPresGroup(tpl.presentationGroup);
+    setPresentationName(tpl.presentationName ?? null);
     setBaseQuantity(String(Math.max(1, tpl.baseQuantity ?? 1)));
     const inferredCompanion: "ally" | "house" | "both" =
       tpl.companionType ??
@@ -153,6 +267,16 @@ export function CentralizedCombosTab({
     );
     setPricingMode(tpl.pricingMode);
     setPriceValue(String(tpl.priceValue));
+    const isTemp = hasEventSchedule(tpl);
+    setScheduleMode(isTemp ? "event" : "permanent");
+    setEventTag(tpl.eventTag ?? "");
+    setValidFrom(tpl.validFrom ?? "");
+    setValidUntil(tpl.validUntil ?? "");
+    setDaysOfWeek(
+      tpl.daysOfWeek && tpl.daysOfWeek.length > 0 ? tpl.daysOfWeek : [1, 2, 3, 4, 5, 6, 7],
+    );
+    setStartTime(tpl.startTime ?? "");
+    setEndTime(tpl.endTime ?? "");
     setShowBuilder(true);
   };
 
@@ -213,37 +337,70 @@ export function CentralizedCombosTab({
     sType: "category" | "product",
     tId: string,
     pGroup: PresentationGroup,
+    pName?: string | null,
   ) => {
     const scopeProducts = store.menuProducts.filter((p) =>
       sType === "category" ? p.categoryId === tId : p.id === tId,
     );
     return scopeProducts.filter((prod) =>
       store.presentations.some(
-        (pr) => pr.menuProductId === prod.id && pr.presentationGroup === pGroup,
+        (pr) =>
+          pr.menuProductId === prod.id &&
+          comboTemplateMatchesPresentation(
+            {
+              scopeType: sType,
+              targetId: tId,
+              presentationGroup: pGroup,
+              presentationName: pName ?? null,
+            },
+            prod,
+            pr,
+          ),
       ),
     );
   };
 
-  const availableGroupsInTarget = useMemo(() => {
-    const scopeProducts = store.menuProducts.filter((p) =>
-      scopeType === "category" ? p.categoryId === effectiveTargetId : p.id === effectiveTargetId,
+  const targetPresentationOptions = useMemo(() => {
+    const scopeProdIds = new Set(
+      store.menuProducts
+        .filter((p) =>
+          scopeType === "category" ? p.categoryId === effectiveTargetId : p.id === effectiveTargetId,
+        )
+        .map((p) => p.id),
     );
-    const counts = new Map<PresentationGroup, number>();
-    for (const prod of scopeProducts) {
-      const seen = new Set<PresentationGroup>();
-      for (const pr of store.presentations) {
-        if (pr.menuProductId === prod.id && !seen.has(pr.presentationGroup)) {
-          seen.add(pr.presentationGroup);
-          counts.set(pr.presentationGroup, (counts.get(pr.presentationGroup) ?? 0) + 1);
-        }
-      }
-    }
-    return Array.from(counts.entries());
+    return deduplicatePresentationsByName(store.presentations, scopeProdIds);
   }, [store.menuProducts, store.presentations, scopeType, effectiveTargetId]);
 
+  const otherBranchPresentationOptions = useMemo(() => {
+    const targetKeys = new Set(targetPresentationOptions.map((o) => o.key));
+    return deduplicatePresentationsByName(store.presentations).filter(
+      (o) => !targetKeys.has(o.key),
+    );
+  }, [store.presentations, targetPresentationOptions]);
+
+  const allBranchPresentationOptions = useMemo(
+    () => [...targetPresentationOptions, ...otherBranchPresentationOptions],
+    [targetPresentationOptions, otherBranchPresentationOptions],
+  );
+
+  const selectedPresentationLabel =
+    presentationName?.trim() || PRES_GROUP_LABELS[presGroup] || presGroup;
+
+  const selectedPresSelectValue = presentationName?.trim()
+    ? `name:${presentationName.trim()}`
+    : `group:${presGroup}`;
+
   const draftMatchingProducts = useMemo(
-    () => getMatchingProductsForRule(scopeType, effectiveTargetId, presGroup),
-    [store.menuProducts, store.presentations, scopeType, effectiveTargetId, presGroup],
+    () =>
+      getMatchingProductsForRule(scopeType, effectiveTargetId, presGroup, presentationName),
+    [
+      store.menuProducts,
+      store.presentations,
+      scopeType,
+      effectiveTargetId,
+      presGroup,
+      presentationName,
+    ],
   );
 
   const selectedAllyObj =
@@ -267,20 +424,59 @@ export function CentralizedCombosTab({
             displayQuantity: Number(r.displayQuantity),
           }));
 
+  const invalidEventDateRange =
+    scheduleMode === "event" && Boolean(validFrom && validUntil && validFrom > validUntil);
+
   const canSaveCombo =
     comboName.trim().length > 0 &&
     Boolean(effectiveTargetId) &&
+    !invalidEventDateRange &&
     (companionType !== "house" || validHouseRecipes.length > 0) &&
     (companionType !== "ally" || Boolean(allyId) || store.allies.length === 0);
 
+  const applyEventPreset = (preset: "today" | "weekend" | "custom") => {
+    haptics.tap();
+    setScheduleMode("event");
+    if (preset === "today") {
+      setEventTag((prev) => prev.trim() || "Solo hoy");
+      setValidFrom(yyyymmdd);
+      setValidUntil(yyyymmdd);
+      setDaysOfWeek([1, 2, 3, 4, 5, 6, 7]);
+      setStartTime("");
+      setEndTime("");
+    } else if (preset === "weekend") {
+      const daysUntilFri = isoDay <= 5 ? 5 - isoDay : 0;
+      const friDate = isoDay >= 5 ? shiftDateYYYYMMDD(yyyymmdd, 5 - isoDay) : shiftDateYYYYMMDD(yyyymmdd, daysUntilFri);
+      const sunDate = shiftDateYYYYMMDD(friDate, 2);
+      setEventTag((prev) => prev.trim() || "Fin de semana");
+      setValidFrom(friDate);
+      setValidUntil(sunDate);
+      setDaysOfWeek([5, 6, 7]);
+      setStartTime("");
+      setEndTime("");
+    } else {
+      setEventTag((prev) => prev.trim() || "Evento");
+      if (!validFrom) setValidFrom(yyyymmdd);
+    }
+  };
+
+  const toggleEventDay = (dayId: number) => {
+    haptics.tap();
+    setDaysOfWeek((prev) =>
+      prev.includes(dayId) ? prev.filter((d) => d !== dayId) : [...prev, dayId].sort(),
+    );
+  };
+
   const handleSaveCombo = () => {
     if (!canSaveCombo) return;
+    const isEvent = scheduleMode === "event";
     const payload = {
       name: comboName.trim(),
       shortLabel: shortLabel.trim() || null,
       scopeType,
       targetId: effectiveTargetId,
       presentationGroup: presGroup,
+      presentationName: presentationName?.trim() || null,
       baseQuantity: Math.max(1, Math.trunc(Number(baseQuantity) || 1)),
       companionType,
       pricingMode,
@@ -289,6 +485,13 @@ export function CentralizedCombosTab({
       allyPayoutAmount:
         companionType === "house" || !allyId ? 0 : Math.max(0, Number(allyPayout) || 0),
       fixedRecipes: validHouseRecipes,
+      eventTag: isEvent ? eventTag.trim() || "Evento" : null,
+      validFrom: isEvent && validFrom ? validFrom : null,
+      validUntil: isEvent && validUntil ? validUntil : null,
+      daysOfWeek:
+        isEvent && daysOfWeek.length > 0 && daysOfWeek.length < 7 ? daysOfWeek : null,
+      startTime: isEvent && startTime ? startTime : null,
+      endTime: isEvent && endTime ? endTime : null,
     };
 
     void runAction(
@@ -381,8 +584,10 @@ export function CentralizedCombosTab({
                 <button
                   type="button"
                   onClick={() => {
+                    const nextTarget = store.categories[0]?.id ?? "";
                     setScopeType("category");
-                    setTargetId(store.categories[0]?.id ?? "");
+                    setTargetId(nextTarget);
+                    pickDefaultPresentationForTarget("category", nextTarget);
                   }}
                   className={`rounded-md px-2.5 py-1 font-bold ${
                     scopeType === "category"
@@ -395,8 +600,10 @@ export function CentralizedCombosTab({
                 <button
                   type="button"
                   onClick={() => {
+                    const nextTarget = store.menuProducts[0]?.id ?? "";
                     setScopeType("product");
-                    setTargetId(store.menuProducts[0]?.id ?? "");
+                    setTargetId(nextTarget);
+                    pickDefaultPresentationForTarget("product", nextTarget);
                   }}
                   className={`rounded-md px-2.5 py-1 font-bold ${
                     scopeType === "product"
@@ -416,7 +623,11 @@ export function CentralizedCombosTab({
                 </label>
                 <select
                   value={effectiveTargetId}
-                  onChange={(e) => setTargetId(e.target.value)}
+                  onChange={(e) => {
+                    const nextTarget = e.target.value;
+                    setTargetId(nextTarget);
+                    pickDefaultPresentationForTarget(scopeType, nextTarget);
+                  }}
                   className="w-full rounded-xl border border-white/15 bg-card px-3 py-2"
                 >
                   {scopeType === "category"
@@ -434,18 +645,65 @@ export function CentralizedCombosTab({
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-muted-foreground">
-                  Presentación incluida
+                  Presentación incluida (sincronizada de Carta)
                 </label>
                 <select
-                  value={presGroup}
-                  onChange={(e) => setPresGroup(e.target.value as PresentationGroup)}
+                  value={selectedPresSelectValue}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val.startsWith("name:")) {
+                      const chosenName = val.slice(5);
+                      const found = allBranchPresentationOptions.find(
+                        (o) => o.name.toLowerCase() === chosenName.toLowerCase(),
+                      );
+                      setPresentationName(chosenName);
+                      if (found) setPresGroup(found.group);
+                    } else if (val.startsWith("group:")) {
+                      setPresentationName(null);
+                      setPresGroup(val.slice(6) as PresentationGroup);
+                    }
+                  }}
                   className="w-full rounded-xl border border-white/15 bg-card px-3 py-2"
                 >
-                  {PRES_GROUPS.map((g) => (
-                    <option key={g.id} value={g.id}>
-                      {g.label}
-                    </option>
-                  ))}
+                  {targetPresentationOptions.length > 0 && (
+                    <optgroup label={`En ${effectiveTargetName}`}>
+                      {targetPresentationOptions.map((opt) => (
+                        <option key={`t:${opt.key}`} value={`name:${opt.name}`}>
+                          {opt.name}
+                          {opt.productCount > 1 ? ` (${opt.productCount} productos)` : ""}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {otherBranchPresentationOptions.length > 0 && (
+                    <optgroup label="Otras presentaciones creadas en la sucursal">
+                      {otherBranchPresentationOptions.map((opt) => (
+                        <option key={`o:${opt.key}`} value={`name:${opt.name}`}>
+                          {opt.name}
+                          {opt.productCount > 1 ? ` (${opt.productCount} productos)` : ""}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {presentationName &&
+                    !allBranchPresentationOptions.some(
+                      (o) => o.key === presentationName.trim().toLowerCase(),
+                    ) && (
+                      <option value={`name:${presentationName.trim()}`}>
+                        {presentationName.trim()} (actual)
+                      </option>
+                    )}
+                  {(!presentationName || allBranchPresentationOptions.length === 0) && (
+                    <optgroup label="Por tipo genérico (compatibilidad)">
+                      {(Object.keys(PRES_GROUP_LABELS) as PresentationGroup[])
+                        .filter((g) => g !== "combo")
+                        .map((g) => (
+                          <option key={`g:${g}`} value={`group:${g}`}>
+                            Cualquier {PRES_GROUP_LABELS[g]}
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
                 </select>
               </div>
               <div>
@@ -513,7 +771,7 @@ export function CentralizedCombosTab({
                 <input
                   type="text"
                   maxLength={60}
-                  placeholder={`Ej. Combo 1 (vacío → "${presGroup} + acompañamiento")`}
+                  placeholder={`Ej. Combo 1 (vacío → "${selectedPresentationLabel} + acompañamiento")`}
                   value={shortLabel}
                   onChange={(e) => setShortLabel(e.target.value)}
                   className="w-full rounded-xl border border-white/15 bg-card px-3 py-2"
@@ -662,9 +920,169 @@ export function CentralizedCombosTab({
             )}
           </div>
 
-          {/* PASO 3: Precio y Vista previa */}
+          {/* PASO 3: Vigencia / Evento temporal (opcional) */}
           <div className="space-y-3 rounded-xl border border-white/10 bg-background/55 p-3.5">
-            <p className="font-bold text-foreground">3. Precio al cliente</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="flex items-center gap-1.5 font-bold text-foreground">
+                <Calendar className="h-3.5 w-3.5 text-accent" />
+                3. Vigencia del combo (Permanente o Temporal / Evento)
+              </p>
+              <div className="flex rounded-lg bg-secondary p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.tap();
+                    setScheduleMode("permanent");
+                  }}
+                  className={`rounded-md px-2.5 py-1 font-bold ${
+                    scheduleMode === "permanent"
+                      ? "bg-primary text-primary-foreground"
+                      : "text-muted-foreground"
+                  }`}
+                >
+                  Permanente
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyEventPreset("custom")}
+                  className={`rounded-md px-2.5 py-1 font-bold ${
+                    scheduleMode === "event"
+                      ? "bg-accent text-primary-foreground"
+                      : "text-muted-foreground"
+                  }`}
+                >
+                  Temporal / Evento
+                </button>
+              </div>
+            </div>
+
+            {scheduleMode === "permanent" ? (
+              <p className="text-[11px] text-muted-foreground">
+                Disponible todos los días en el POS mientras esté activo (y el aliado esté abierto, si aplica).
+              </p>
+            ) : (
+              <div className="space-y-3 rounded-xl border border-accent/25 bg-accent/5 p-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-muted-foreground">Atajos:</span>
+                  <button
+                    type="button"
+                    onClick={() => applyEventPreset("today")}
+                    className="press-response rounded-lg bg-accent/15 px-2.5 py-1 text-[11px] font-bold text-accent hover:bg-accent/25"
+                  >
+                    Solo hoy ({yyyymmdd})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyEventPreset("weekend")}
+                    className="press-response rounded-lg bg-accent/15 px-2.5 py-1 text-[11px] font-bold text-accent hover:bg-accent/25"
+                  >
+                    Fin de semana (Vie–Dom)
+                  </button>
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-muted-foreground">
+                      Etiqueta del evento (POS)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={40}
+                      placeholder="Ej. Festival, Noche Rock, Finde"
+                      value={eventTag}
+                      onChange={(e) => setEventTag(e.target.value)}
+                      className="w-full rounded-xl border border-white/15 bg-card px-3 py-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-muted-foreground">
+                      Válido desde
+                    </label>
+                    <input
+                      type="date"
+                      value={validFrom}
+                      onChange={(e) => setValidFrom(e.target.value)}
+                      className="w-full rounded-xl border border-white/15 bg-card px-3 py-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-muted-foreground">
+                      Válido hasta
+                    </label>
+                    <input
+                      type="date"
+                      value={validUntil}
+                      onChange={(e) => setValidUntil(e.target.value)}
+                      className="w-full rounded-xl border border-white/15 bg-card px-3 py-2"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <p className="mb-1 text-[11px] text-muted-foreground">Días activos</p>
+                    <div className="grid grid-cols-7 gap-1">
+                      {WEEK_DAYS.map((d) => {
+                        const active = daysOfWeek.includes(d.id);
+                        return (
+                          <button
+                            key={d.id}
+                            type="button"
+                            onClick={() => toggleEventDay(d.id)}
+                            className={`press-response min-h-8 rounded-lg text-[11px] font-bold ${
+                              active
+                                ? "bg-accent text-primary-foreground"
+                                : "bg-secondary text-muted-foreground"
+                            }`}
+                          >
+                            {d.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-muted-foreground">
+                        Hora inicio (opc.)
+                      </label>
+                      <input
+                        type="time"
+                        value={startTime}
+                        onChange={(e) => setStartTime(e.target.value)}
+                        className="w-full rounded-xl border border-white/15 bg-card px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-muted-foreground">
+                        Hora fin (opc.)
+                      </label>
+                      <input
+                        type="time"
+                        value={endTime}
+                        onChange={(e) => setEndTime(e.target.value)}
+                        className="w-full rounded-xl border border-white/15 bg-card px-2.5 py-1.5"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {invalidEventDateRange && (
+                  <p className="text-[11px] font-bold text-destructive">
+                    La fecha «Válido desde» no puede ser posterior a «Válido hasta».
+                  </p>
+                )}
+
+                <p className="text-[11px] text-muted-foreground">
+                  Aparece automáticamente en el POS y en Mi Cuenta durante estas fechas/horarios y se oculta solo al terminar el evento.
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* PASO 4: Precio y Vista previa */}
+          <div className="space-y-3 rounded-xl border border-white/10 bg-background/55 p-3.5">
+            <p className="font-bold text-foreground">4. Precio al cliente y Vista previa</p>
             <div className="grid gap-2 sm:grid-cols-2">
               <select
                 value={pricingMode}
@@ -709,7 +1127,7 @@ export function CentralizedCombosTab({
                           shortLabel: shortLabel.trim() || null,
                           baseQuantity: Math.max(1, Math.trunc(Number(baseQuantity) || 1)),
                         },
-                        presGroup,
+                        selectedPresentationLabel,
                       )}
                     </strong>{" "}
                     (
@@ -723,19 +1141,22 @@ export function CentralizedCombosTab({
             ) : (
               <div className="space-y-1.5 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-[11px] text-warning">
                 <p className="font-bold">
-                  Atención: ningún producto en «{effectiveTargetName}» tiene presentación de tipo «{presGroup}».
+                  Atención: ningún producto en «{effectiveTargetName}» tiene la presentación «{selectedPresentationLabel}».
                 </p>
-                {availableGroupsInTarget.length > 0 && (
+                {targetPresentationOptions.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-muted-foreground">Presentaciones disponibles aquí:</span>
-                    {availableGroupsInTarget.map(([grp, cnt]) => (
+                    {targetPresentationOptions.map((opt) => (
                       <button
-                        key={grp}
+                        key={opt.key}
                         type="button"
-                        onClick={() => setPresGroup(grp)}
-                        className="rounded-lg bg-warning/20 px-2 py-0.5 font-bold capitalize text-warning hover:bg-warning/30"
+                        onClick={() => {
+                          setPresentationName(opt.name);
+                          setPresGroup(opt.group);
+                        }}
+                        className="rounded-lg bg-warning/20 px-2 py-0.5 font-bold text-warning hover:bg-warning/30"
                       >
-                        Usar {grp} ({cnt})
+                        Usar {opt.name} ({opt.productCount})
                       </button>
                     ))}
                   </div>
@@ -808,7 +1229,25 @@ export function CentralizedCombosTab({
                 ct.scopeType,
                 ct.targetId,
                 ct.presentationGroup,
+                ct.presentationName,
               );
+              const presDisplayLabel =
+                ct.presentationName?.trim() || PRES_GROUP_LABELS[ct.presentationGroup] || ct.presentationGroup;
+              const isEventCombo = hasEventSchedule(ct);
+              const isScheduledNow = isComboTemplateScheduledAt(ct, {
+                isoDayOfWeek: isoDay,
+                currentTimeHHMM: hhmm,
+                currentDateYYYYMMDD: yyyymmdd,
+              });
+              const eventStatusBadge = isEventCombo
+                ? ct.validUntil && yyyymmdd > ct.validUntil
+                  ? { label: "Evento finalizado", cls: "bg-secondary text-muted-foreground" }
+                  : ct.validFrom && yyyymmdd < ct.validFrom
+                    ? { label: `Programado · ${ct.validFrom}`, cls: "bg-primary/15 text-primary" }
+                    : isScheduledNow
+                      ? { label: `${ct.eventTag?.trim() || "Evento"} · Activo ahora`, cls: "bg-success/15 text-success" }
+                      : { label: `${ct.eventTag?.trim() || "Evento"} · Fuera de horario`, cls: "bg-warning/15 text-warning" }
+                : null;
               const qty = Math.max(1, ct.baseQuantity ?? 1);
               const houseItems = ct.fixedRecipes ?? [];
               return (
@@ -826,13 +1265,13 @@ export function CentralizedCombosTab({
                             <span>{ct.shortLabel.trim()}</span>
                             <span className="ml-1.5 text-xs font-normal text-muted-foreground">
                               ({qty > 1 ? `${qty}× ` : ""}
-                              <span className="capitalize">{ct.presentationGroup}</span> + {ct.name})
+                              {presDisplayLabel} + {ct.name})
                             </span>
                           </>
                         ) : (
                           <>
                             {qty > 1 ? `${qty}× ` : ""}
-                            <span className="capitalize">{ct.presentationGroup}</span> + {ct.name}
+                            {presDisplayLabel} + {ct.name}
                           </>
                         )}
                       </p>
@@ -845,7 +1284,44 @@ export function CentralizedCombosTab({
                       >
                         {ct.scopeType === "category" ? `Cat: ${targetName}` : targetName}
                       </span>
+                      {eventStatusBadge && (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${eventStatusBadge.cls}`}
+                        >
+                          <Calendar className="h-2.5 w-2.5" />
+                          {eventStatusBadge.label}
+                        </span>
+                      )}
                     </div>
+
+                    {isEventCombo && (
+                      <p className="flex flex-wrap items-center gap-1.5 text-[11px] text-accent">
+                        <Clock className="h-3 w-3 shrink-0" />
+                        <span>
+                          {[
+                            ct.validFrom && ct.validUntil
+                              ? ct.validFrom === ct.validUntil
+                                ? `Fecha: ${ct.validFrom}`
+                                : `${ct.validFrom} → ${ct.validUntil}`
+                              : ct.validFrom
+                                ? `Desde ${ct.validFrom}`
+                                : ct.validUntil
+                                  ? `Hasta ${ct.validUntil}`
+                                  : null,
+                            ct.daysOfWeek && ct.daysOfWeek.length > 0 && ct.daysOfWeek.length < 7
+                              ? ct.daysOfWeek
+                                  .map((d) => WEEK_DAYS.find((w) => w.id === d)?.label ?? "")
+                                  .join("·")
+                              : null,
+                            ct.startTime || ct.endTime
+                              ? `${ct.startTime ?? "00:00"}–${ct.endTime ?? "23:59"}`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      </p>
+                    )}
 
                     <p className="text-[11px] text-muted-foreground">
                       {matchedProds.length > 0 ? (
@@ -860,7 +1336,7 @@ export function CentralizedCombosTab({
                         </span>
                       ) : (
                         <span className="text-warning">
-                          Sin productos con presentación «{ct.presentationGroup}» en esta selección
+                          Sin productos con presentación «{presDisplayLabel}» en esta selección
                         </span>
                       )}
                       {ctAllyClosedNow ? " · Aliado cerrado ahora" : ""}

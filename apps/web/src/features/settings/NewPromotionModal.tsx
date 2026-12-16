@@ -79,6 +79,9 @@ export function NewPromotionModal({
     editingRule?.scopeType ?? "category",
   );
   const [targetId, setTargetId] = useState(editingRule?.targetId ?? categories[0]?.id ?? "");
+  const [presentationNames, setPresentationNames] = useState<string[]>(
+    editingRule?.config.presentationNames ?? [],
+  );
   const [presentationGroups, setPresentationGroups] = useState<PresentationGroup[]>(
     editingRule?.config.presentationGroups ?? [],
   );
@@ -88,33 +91,55 @@ export function NewPromotionModal({
     [products],
   );
 
-  const availablePresentationGroups = useMemo(() => {
-    const groupSet = new Set<PresentationGroup>();
+  // Deduplicated created presentations (case-insensitive) for the selected scope, so repeated names show once!
+  const availablePresentationNames = useMemo(() => {
+    const byKey = new Map<string, { name: string; count: number }>();
+    const addPres = (pr: ProductPresentation) => {
+      const trimmed = pr.name.trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      const existing = byKey.get(key);
+      if (existing) existing.count += 1;
+      else byKey.set(key, { name: trimmed, count: 1 });
+    };
+
     if (scopeType === "category" && targetId) {
       const catProductIds = new Set(
         products.filter((p) => p.categoryId === targetId).map((p) => p.id),
       );
       for (const pr of presentations) {
-        if (catProductIds.has(pr.menuProductId)) {
-          groupSet.add(pr.presentationGroup);
-        }
+        if (catProductIds.has(pr.menuProductId)) addPres(pr);
       }
     } else if (scopeType === "product" && targetId) {
       for (const pr of presentations) {
-        if (pr.menuProductId === targetId) {
-          groupSet.add(pr.presentationGroup);
-        }
+        if (pr.menuProductId === targetId) addPres(pr);
       }
     } else if (scopeType === "order") {
-      for (const pr of presentations) {
-        groupSet.add(pr.presentationGroup);
-      }
+      for (const pr of presentations) addPres(pr);
     }
-    for (const g of presentationGroups) {
-      groupSet.add(g);
+
+    for (const savedName of presentationNames) {
+      const trimmed = savedName.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!byKey.has(key)) byKey.set(key, { name: trimmed, count: 0 });
     }
-    return groupSet.size > 0 ? Array.from(groupSet) : FALLBACK_GROUPS;
-  }, [scopeType, targetId, products, presentations, presentationGroups]);
+
+    return Array.from(byKey.values()).sort(
+      (a, b) => b.count - a.count || a.name.localeCompare(b.name, "es"),
+    );
+  }, [scopeType, targetId, products, presentations, presentationNames]);
+
+  const togglePresentationName = (presName: string) => {
+    haptics.tap();
+    const key = presName.trim().toLowerCase();
+    setPresentationGroups([]);
+    setPresentationNames((prev) =>
+      prev.some((n) => n.trim().toLowerCase() === key)
+        ? prev.filter((n) => n.trim().toLowerCase() !== key)
+        : [...prev, presName.trim()],
+    );
+  };
 
   const togglePresentationGroup = (group: PresentationGroup) => {
     haptics.tap();
@@ -149,6 +174,7 @@ export function NewPromotionModal({
 
   const applyPreset = (preset: PromoPreset) => {
     haptics.tap();
+    setPresentationNames([]);
     setPresentationGroups([]);
     if (preset === "bxgy_3x2_women") {
       setName("Mes de la Mujer · Mesa con Chicas 3x2");
@@ -239,8 +265,12 @@ export function NewPromotionModal({
     } else if (ruleType === "fixed_price") {
       config.fixedUnitPrice = Number(fixedUnitPrice) || 0;
     }
-    if (scopeType !== "presentation" && presentationGroups.length > 0) {
-      config.presentationGroups = presentationGroups;
+    if (scopeType !== "presentation") {
+      if (presentationNames.length > 0) {
+        config.presentationNames = presentationNames;
+      } else if (presentationGroups.length > 0) {
+        config.presentationGroups = presentationGroups;
+      }
     }
 
     setSaving(true);
@@ -421,6 +451,7 @@ export function NewPromotionModal({
                   onChange={(e) => {
                     const next = e.target.value as PromotionScopeType;
                     setScopeType(next);
+                    setPresentationNames([]);
                     setPresentationGroups([]);
                     if (next === "category") setTargetId(categories[0]?.id ?? "");
                     else if (next === "product") setTargetId(products[0]?.id ?? "");
@@ -444,6 +475,7 @@ export function NewPromotionModal({
                   value={targetId}
                   onChange={(e) => {
                     setTargetId(e.target.value);
+                    setPresentationNames([]);
                     setPresentationGroups([]);
                   }}
                   className="w-full rounded-xl border border-white/15 bg-background px-3 py-2 text-sm"
@@ -474,12 +506,14 @@ export function NewPromotionModal({
               <div className="rounded-xl border border-white/10 bg-background/50 p-3">
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <label className="text-xs font-semibold text-foreground">
-                    Filtrar por presentación (opcional)
+                    Filtrar por presentación creada (opcional)
                   </label>
                   <span className="text-[11px] text-muted-foreground">
-                    {presentationGroups.length === 0
-                      ? "Todas las presentaciones"
-                      : `Solo: ${presentationGroups.map((g) => PRESENTATION_GROUP_LABELS[g]).join(", ")}`}
+                    {presentationNames.length > 0
+                      ? `Solo: ${presentationNames.join(", ")}`
+                      : presentationGroups.length > 0
+                        ? `Solo tipo: ${presentationGroups.map((g) => PRESENTATION_GROUP_LABELS[g]).join(", ")}`
+                        : "Todas las presentaciones"}
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
@@ -487,38 +521,74 @@ export function NewPromotionModal({
                     type="button"
                     onClick={() => {
                       haptics.tap();
+                      setPresentationNames([]);
                       setPresentationGroups([]);
                     }}
                     className={`press-response rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
-                      presentationGroups.length === 0
+                      presentationNames.length === 0 && presentationGroups.length === 0
                         ? "border-primary bg-primary/20 text-primary"
                         : "border-white/10 bg-secondary/60 text-muted-foreground hover:text-foreground"
                     }`}
                   >
                     Todas
                   </button>
-                  {availablePresentationGroups.map((group) => {
-                    const selected = presentationGroups.includes(group);
-                    return (
+                  {availablePresentationNames.length > 0
+                    ? availablePresentationNames.map((item) => {
+                        const key = item.name.toLowerCase();
+                        const selected = presentationNames.some(
+                          (n) => n.trim().toLowerCase() === key,
+                        );
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => togglePresentationName(item.name)}
+                            className={`press-response rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
+                              selected
+                                ? "border-success bg-success/20 text-success"
+                                : "border-white/10 bg-secondary/60 text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            {item.name}
+                            {item.count > 1 ? ` (${item.count})` : ""}
+                          </button>
+                        );
+                      })
+                    : FALLBACK_GROUPS.map((group) => {
+                        const selected = presentationGroups.includes(group);
+                        return (
+                          <button
+                            key={group}
+                            type="button"
+                            onClick={() => togglePresentationGroup(group)}
+                            className={`press-response rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
+                              selected
+                                ? "border-success bg-success/20 text-success"
+                                : "border-white/10 bg-secondary/60 text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            {PRESENTATION_GROUP_LABELS[group]}
+                          </button>
+                        );
+                      })}
+                </div>
+                {presentationNames.length === 0 && presentationGroups.length > 0 && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-warning">
+                    <span>Filtro heredado por tipo:</span>
+                    {presentationGroups.map((group) => (
                       <button
                         key={group}
                         type="button"
                         onClick={() => togglePresentationGroup(group)}
-                        className={`press-response rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
-                          selected
-                            ? "border-success bg-success/20 text-success"
-                            : "border-white/10 bg-secondary/60 text-muted-foreground hover:text-foreground"
-                        }`}
+                        className="rounded-md bg-warning/20 px-2 py-0.5 font-bold text-warning"
                       >
-                        {PRESENTATION_GROUP_LABELS[group]}
+                        {PRESENTATION_GROUP_LABELS[group]} ×
                       </button>
-                    );
-                  })}
-                </div>
+                    ))}
+                  </div>
+                )}
                 <p className="mt-2 text-[11px] text-muted-foreground">
-                  Ej.: elige categoría <strong>Cervezas Artesanales</strong> y marca solo{" "}
-                  <strong>Pinta</strong> o solo <strong>Jirafa</strong> para aplicar a todas las
-                  cervezas en ese formato.
+                  Se actualiza automáticamente con las presentaciones creadas en Carta (sin duplicados).
                 </p>
               </div>
             )}

@@ -24,6 +24,7 @@ import type {
 import { apiFetch } from "../../infrastructure/api/api-client.js";
 import type { useLiquiStock } from "../../infrastructure/sync/useLiquiStock.js";
 import { useFeedback } from "../../shared/components/FeedbackProvider.js";
+import { ImageCropModal } from "../../shared/components/ImageCropModal.js";
 import { ProductVisualAvatar } from "../../shared/components/ProductTypeIcon.js";
 import { formatCOP } from "../../shared/lib/format.js";
 import { haptics } from "../../shared/lib/haptics.js";
@@ -36,6 +37,7 @@ interface PresEditDraft {
   name: string;
   presentationGroup: PresentationGroup;
   salePrice: string;
+  isAvailable: boolean;
   inventoryItemId: string;
   displayQuantity: string;
   displayUnit: DisplayUnit;
@@ -66,6 +68,11 @@ export function CatalogPricesTab({
   const [search, setSearch] = useState("");
   const [selectedCatId, setSelectedCatId] = useState<string>("all");
   const [uploadingProductId, setUploadingProductId] = useState<string | null>(null);
+  const [pendingCrop, setPendingCrop] = useState<{
+    productId: string;
+    productName: string;
+    file: File;
+  } | null>(null);
   const [saving, setSaving] = useState(false);
 
   // Admin "Organizar Carta" mode (reorders categories, products inside categories, and presentations -> 1:1 in POS)
@@ -94,6 +101,13 @@ export function CatalogPricesTab({
   const [newPresQty, setNewPresQty] = useState("1.5");
   const [newPresFoamPct, setNewPresFoamPct] = useState("5");
   const [newPresPurgeMl, setNewPresPurgeMl] = useState("20");
+  const [newPresIndependentStock, setNewPresIndependentStock] = useState(false);
+  const [newPresIndVolumeMl, setNewPresIndVolumeMl] = useState("");
+  const [newPresIndInitialUnits, setNewPresIndInitialUnits] = useState("0");
+  const [newPresIndInitialCost, setNewPresIndInitialCost] = useState("0");
+  const [newPresExtraMixers, setNewPresExtraMixers] = useState<
+    Array<{ inventoryItemId: string; displayQuantity: string; displayUnit: DisplayUnit }>
+  >([]);
 
   const sortedCategories = useMemo(
     () =>
@@ -112,6 +126,40 @@ export function CatalogPricesTab({
     () => new Map(store.presentations.map((p) => [p.id, p])),
     [store.presentations],
   );
+
+  // Deduplicated presentation names already created in this branch for 1-tap reuse across products
+  const existingPresentationSuggestions = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        name: string;
+        group: PresentationGroup;
+        displayQty?: number;
+        displayUnit?: DisplayUnit;
+        count: number;
+      }
+    >();
+    for (const pr of store.presentations) {
+      const trimmed = pr.name.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        map.set(key, {
+          name: trimmed,
+          group: pr.presentationGroup,
+          displayQty: pr.recipes[0]?.displayQuantity,
+          displayUnit: pr.recipes[0]?.displayUnit,
+          count: 1,
+        });
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => b.count - a.count || a.name.localeCompare(b.name, "es"),
+    );
+  }, [store.presentations]);
 
   const groupedProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -255,6 +303,7 @@ export function CatalogPricesTab({
         name: pr.name,
         presentationGroup: pr.presentationGroup,
         salePrice: String(pr.salePrice),
+        isAvailable: pr.isAvailable,
         inventoryItemId: pr.recipes[0]?.inventoryItemId ?? "",
         displayQuantity: String(pr.recipes[0]?.displayQuantity ?? 1),
         displayUnit: pr.recipes[0]?.displayUnit ?? "unit",
@@ -300,6 +349,7 @@ export function CatalogPricesTab({
             name: draft.name.trim() || orig.name,
             presentationGroup: draft.presentationGroup,
             salePrice: Math.max(0, Number(draft.salePrice) || 0),
+            isAvailable: draft.isAvailable,
             ...(recipesPayload ? { recipes: recipesPayload } : {}),
           }),
         });
@@ -348,6 +398,28 @@ export function CatalogPricesTab({
 
   const handleCreatePresentation = () => {
     if (!effectivePresProductId || !newPresName.trim()) return;
+    const extraRecipesPayload = newPresExtraMixers
+      .filter((m) => m.inventoryItemId && Number(m.displayQuantity) > 0)
+      .map((m) => ({
+        inventoryItemId: m.inventoryItemId,
+        displayUnit: m.displayUnit,
+        displayQuantity: Math.max(0.001, Number(m.displayQuantity) || 1),
+        pourLossPercent: 0,
+        fixedLossBase: 0,
+      }));
+    const baseRecipes =
+      !newPresIndependentStock && effectivePresInvId
+        ? [
+            {
+              inventoryItemId: effectivePresInvId,
+              displayUnit: newPresUnit,
+              displayQuantity: Math.max(0.001, Number(newPresQty) || 1),
+              pourLossPercent: selectedPresSupportsFoam ? Number(newPresFoamPct) || 0 : 0,
+              fixedLossBase: selectedPresSupportsFoam ? Number(newPresPurgeMl) || 0 : 0,
+            },
+          ]
+        : [];
+
     void runAction(`Presentación "${newPresName.trim()}" añadida`, async () => {
       await apiFetch(`/api/v1/branches/${branchId}/presentations`, {
         method: "POST",
@@ -357,20 +429,27 @@ export function CatalogPricesTab({
           shortLabel: newPresName.trim().slice(0, 14),
           presentationGroup: newPresGroup,
           salePrice: Number(newPresPrice) || 0,
-          recipes: effectivePresInvId
-            ? [
-                {
-                  inventoryItemId: effectivePresInvId,
-                  displayUnit: newPresUnit,
-                  displayQuantity: Math.max(0.001, Number(newPresQty) || 1),
-                  pourLossPercent: selectedPresSupportsFoam ? Number(newPresFoamPct) || 0 : 0,
-                  fixedLossBase: selectedPresSupportsFoam ? Number(newPresPurgeMl) || 0 : 0,
+          ...(newPresIndependentStock
+            ? {
+                createIndependentStock: {
+                  containerLabel: newPresName.trim(),
+                  containerVolumeMl:
+                    Number(newPresIndVolumeMl) > 0 ? Number(newPresIndVolumeMl) : null,
+                  initialStockUnits: Math.max(0, Number(newPresIndInitialUnits) || 0),
+                  initialTotalCost: Math.max(0, Number(newPresIndInitialCost) || 0),
+                  minStockUnits: 1,
                 },
-              ]
-            : [],
+              }
+            : {}),
+          recipes: [...baseRecipes, ...extraRecipesPayload],
         }),
       });
       setShowAddPres(false);
+      setNewPresIndependentStock(false);
+      setNewPresIndVolumeMl("");
+      setNewPresIndInitialUnits("0");
+      setNewPresIndInitialCost("0");
+      setNewPresExtraMixers([]);
     });
   };
 
@@ -675,6 +754,34 @@ export function CatalogPricesTab({
                 <Plus className="h-4 w-4" />
                 Nueva Presentación en Producto Existente (ej. Jarra 1.5L, Jirafa 3L, Shot 2oz)
               </p>
+              {existingPresentationSuggestions.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-muted-foreground">Reutilizar nombre existente:</span>
+                  {existingPresentationSuggestions.slice(0, 10).map((sug) => {
+                    const active = newPresName.trim().toLowerCase() === sug.name.toLowerCase();
+                    return (
+                      <button
+                        key={sug.name.toLowerCase()}
+                        type="button"
+                        onClick={() => {
+                          haptics.tap();
+                          setNewPresName(sug.name);
+                          setNewPresGroup(sug.group);
+                          if (sug.displayQty) setNewPresQty(String(sug.displayQty));
+                          if (sug.displayUnit) setNewPresUnit(sug.displayUnit);
+                        }}
+                        className={`press-response rounded-lg border px-2 py-0.5 font-semibold transition ${
+                          active
+                            ? "border-primary bg-primary/20 text-primary"
+                            : "border-white/10 bg-secondary/70 text-foreground hover:border-primary/40"
+                        }`}
+                      >
+                        {sug.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               <div className="grid gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
                 <select
                   value={effectivePresProductId}
@@ -754,7 +861,151 @@ export function CatalogPricesTab({
               </div>
 
               <div className="flex flex-wrap items-center gap-3 text-xs">
-                {selectedPresSupportsFoam && (
+                <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-warning/30 bg-warning/10 px-3 py-1.5 font-semibold text-warning">
+                  <input
+                    type="checkbox"
+                    checked={newPresIndependentStock}
+                    onChange={(e) => setNewPresIndependentStock(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-warning"
+                  />
+                  Crear stock independiente para este envase (und)
+                </label>
+                {store.inventoryItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const first = store.inventoryItems[0];
+                      if (!first) return;
+                      const u: DisplayUnit =
+                        first.baseUnit === "ml" ? "ml" : first.baseUnit === "g" ? "g" : "unit";
+                      setNewPresExtraMixers((prev) => [
+                        ...prev,
+                        { inventoryItemId: first.id, displayQuantity: "1", displayUnit: u },
+                      ]);
+                    }}
+                    className="rounded-xl bg-secondary px-3 py-1.5 font-bold text-primary"
+                  >
+                    + Incluir mezclador / soda
+                  </button>
+                )}
+              </div>
+
+              {newPresIndependentStock && (
+                <div className="grid gap-2 rounded-xl border border-warning/25 bg-warning/5 p-3 text-xs sm:grid-cols-3">
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-muted-foreground">
+                      Stock inicial (und)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={newPresIndInitialUnits}
+                      onChange={(e) => setNewPresIndInitialUnits(e.target.value)}
+                      className="w-full rounded-lg border border-white/15 bg-background px-2.5 py-1.5 font-bold tabular-nums"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-muted-foreground">
+                      Costo compra total (COP)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={newPresIndInitialCost}
+                      onChange={(e) => setNewPresIndInitialCost(e.target.value)}
+                      className="w-full rounded-lg border border-white/15 bg-background px-2.5 py-1.5 tabular-nums"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-muted-foreground">
+                      Contenido ml (opc., para destape)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      placeholder="Ej. 750 o 1000"
+                      value={newPresIndVolumeMl}
+                      onChange={(e) => setNewPresIndVolumeMl(e.target.value)}
+                      className="w-full rounded-lg border border-white/15 bg-background px-2.5 py-1.5 tabular-nums"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {newPresExtraMixers.length > 0 && (
+                <div className="space-y-1.5 rounded-xl border border-primary/25 bg-primary/5 p-3 text-xs">
+                  <p className="text-[11px] font-bold text-primary">
+                    Mezcladores / insumos adicionales incluidos al vender esta presentación:
+                  </p>
+                  {newPresExtraMixers.map((mx, idx) => (
+                    <div key={idx} className="flex flex-wrap items-center gap-1.5">
+                      <select
+                        value={mx.inventoryItemId}
+                        onChange={(e) => {
+                          const inv = store.inventoryItems.find((x) => x.id === e.target.value);
+                          const u: DisplayUnit =
+                            inv?.baseUnit === "ml" ? "ml" : inv?.baseUnit === "g" ? "g" : "unit";
+                          setNewPresExtraMixers((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, inventoryItemId: e.target.value, displayUnit: u } : row,
+                            ),
+                          );
+                        }}
+                        className="min-w-44 flex-1 rounded-lg border border-white/15 bg-background px-2 py-1.5 text-xs"
+                      >
+                        {store.inventoryItems.map((inv) => (
+                          <option key={inv.id} value={inv.id}>
+                            {inv.name} ({inv.baseUnit})
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="number"
+                        min={0.1}
+                        step="any"
+                        value={mx.displayQuantity}
+                        onChange={(e) =>
+                          setNewPresExtraMixers((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, displayQuantity: e.target.value } : row,
+                            ),
+                          )
+                        }
+                        className="w-16 rounded-lg border border-white/15 bg-background px-2 py-1.5 text-xs font-bold tabular-nums"
+                      />
+                      <select
+                        value={mx.displayUnit}
+                        onChange={(e) =>
+                          setNewPresExtraMixers((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, displayUnit: e.target.value as DisplayUnit } : row,
+                            ),
+                          )
+                        }
+                        className="w-16 rounded-lg border border-white/15 bg-background px-1.5 py-1.5 text-xs"
+                      >
+                        <option value="unit">und</option>
+                        <option value="ml">ml</option>
+                        <option value="oz">oz</option>
+                        <option value="L">L</option>
+                        <option value="g">g</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setNewPresExtraMixers((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="rounded-lg bg-destructive/15 p-1.5 text-destructive"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                {!newPresIndependentStock && selectedPresSupportsFoam && (
                   <>
                     <label className="flex items-center gap-1.5">
                       <span className="text-muted-foreground">% Espuma:</span>
@@ -944,7 +1195,14 @@ export function CatalogPricesTab({
                                   className="hidden"
                                   onChange={(e) => {
                                     const f = e.target.files?.[0];
-                                    if (f) void handleUploadImage(prod.id, f);
+                                    e.target.value = "";
+                                    if (f) {
+                                      setPendingCrop({
+                                        productId: prod.id,
+                                        productName: prod.name,
+                                        file: f,
+                                      });
+                                    }
                                   }}
                                 />
                               </label>
@@ -1004,7 +1262,11 @@ export function CatalogPricesTab({
                                 {editPresDrafts.map((d, idx) => (
                                   <div
                                     key={d.id}
-                                    className="space-y-1.5 rounded-xl border border-white/10 bg-background/60 p-2.5"
+                                    className={`space-y-1.5 rounded-xl border p-2.5 ${
+                                      d.isAvailable
+                                        ? "border-white/10 bg-background/60"
+                                        : "border-warning/35 bg-warning/5 opacity-80"
+                                    }`}
                                   >
                                     <div className="flex flex-wrap items-center gap-1.5">
                                       <input
@@ -1058,6 +1320,39 @@ export function CatalogPricesTab({
                                         }
                                         className="w-24 rounded-lg border border-white/15 bg-card px-2 py-1 text-right font-bold tabular-nums text-primary"
                                       />
+                                      <button
+                                        type="button"
+                                        title={
+                                          d.isAvailable
+                                            ? "Visible en POS (clic para ocultar temporalmente)"
+                                            : "Oculta en POS (clic para activar)"
+                                        }
+                                        onClick={() => {
+                                          haptics.tap();
+                                          setEditPresDrafts((prev) =>
+                                            prev.map((row, i) =>
+                                              i === idx ? { ...row, isAvailable: !row.isAvailable } : row,
+                                            ),
+                                          );
+                                        }}
+                                        className={`press-response flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-bold ${
+                                          d.isAvailable
+                                            ? "bg-success/15 text-success"
+                                            : "bg-warning/20 text-warning"
+                                        }`}
+                                      >
+                                        {d.isAvailable ? (
+                                          <>
+                                            <Eye className="h-3 w-3" />
+                                            <span>Visible</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <EyeOff className="h-3 w-3" />
+                                            <span>Oculta</span>
+                                          </>
+                                        )}
+                                      </button>
                                       {editPresDrafts.length > 1 && (
                                         <button
                                           type="button"
@@ -1167,10 +1462,19 @@ export function CatalogPricesTab({
                               {presList.map((pr) => (
                                 <div
                                   key={pr.id}
-                                  className="flex items-center justify-between gap-2 rounded-xl bg-background/60 px-2.5 py-2 text-xs"
+                                  className={`flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs ${
+                                    pr.isAvailable
+                                      ? "bg-background/60"
+                                      : "border border-warning/30 bg-warning/5 opacity-75"
+                                  }`}
                                 >
                                   <div className="min-w-0">
                                     <span className="font-semibold">{pr.name}</span>
+                                    {!pr.isAvailable && (
+                                      <span className="ml-1.5 rounded bg-warning/20 px-1.5 py-0.5 text-[10px] font-bold text-warning">
+                                        Oculta en POS
+                                      </span>
+                                    )}
                                     {pr.recipes[0] && (
                                       <span className="ml-1.5 text-[11px] text-muted-foreground">
                                         ({pr.recipes[0].displayQuantity} {pr.recipes[0].displayUnit}
@@ -1181,27 +1485,65 @@ export function CatalogPricesTab({
                                       </span>
                                     )}
                                   </div>
-                                  <input
-                                    key={`${pr.id}:${pr.salePrice}`}
-                                    type="number"
-                                    min={0}
-                                    defaultValue={pr.salePrice}
-                                    onBlur={(e) => {
-                                      const v = Number(e.target.value);
-                                      if (v >= 0 && v !== pr.salePrice) {
-                                        void runAction(`Precio actualizado a ${formatCOP(v)}`, async () => {
-                                          await apiFetch(
-                                            `/api/v1/branches/${branchId}/presentations/${pr.id}`,
-                                            {
-                                              method: "PATCH",
-                                              body: JSON.stringify({ salePrice: v }),
-                                            },
-                                          );
-                                        });
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={saving}
+                                      title={
+                                        pr.isAvailable
+                                          ? "Ocultar presentación del POS"
+                                          : "Activar presentación en POS"
                                       }
-                                    }}
-                                    className="w-24 rounded-lg border border-white/10 bg-card px-2 py-1 text-right font-bold tabular-nums text-primary"
-                                  />
+                                      onClick={() =>
+                                        void runAction(
+                                          pr.isAvailable
+                                            ? `${prod.name} (${pr.name}) oculta del POS`
+                                            : `${prod.name} (${pr.name}) visible en POS`,
+                                          async () => {
+                                            await apiFetch(
+                                              `/api/v1/branches/${branchId}/presentations/${pr.id}`,
+                                              {
+                                                method: "PATCH",
+                                                body: JSON.stringify({ isAvailable: !pr.isAvailable }),
+                                              },
+                                            );
+                                          },
+                                        )
+                                      }
+                                      className={`press-response flex h-7 w-7 items-center justify-center rounded-lg ${
+                                        pr.isAvailable
+                                          ? "bg-success/15 text-success"
+                                          : "bg-warning/20 text-warning"
+                                      }`}
+                                    >
+                                      {pr.isAvailable ? (
+                                        <Eye className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <EyeOff className="h-3.5 w-3.5" />
+                                      )}
+                                    </button>
+                                    <input
+                                      key={`${pr.id}:${pr.salePrice}`}
+                                      type="number"
+                                      min={0}
+                                      defaultValue={pr.salePrice}
+                                      onBlur={(e) => {
+                                        const v = Number(e.target.value);
+                                        if (v >= 0 && v !== pr.salePrice) {
+                                          void runAction(`Precio actualizado a ${formatCOP(v)}`, async () => {
+                                            await apiFetch(
+                                              `/api/v1/branches/${branchId}/presentations/${pr.id}`,
+                                              {
+                                                method: "PATCH",
+                                                body: JSON.stringify({ salePrice: v }),
+                                              },
+                                            );
+                                          });
+                                        }
+                                      }}
+                                      className="w-24 rounded-lg border border-white/10 bg-card px-2 py-1 text-right font-bold tabular-nums text-primary"
+                                    />
+                                  </div>
                                 </div>
                               ))}
                             </div>
@@ -1233,6 +1575,19 @@ export function CatalogPricesTab({
               title: "Producto eliminado",
               description: `${name} fue retirado de la carta.`,
             });
+          }}
+        />
+      )}
+      {pendingCrop && (
+        <ImageCropModal
+          file={pendingCrop.file}
+          title={`Ajustar foto · ${pendingCrop.productName}`}
+          defaultAspect="1:1"
+          defaultFitMode="cover"
+          onCancel={() => setPendingCrop(null)}
+          onConfirm={async (cropped) => {
+            await handleUploadImage(pendingCrop.productId, cropped);
+            setPendingCrop(null);
           }}
         />
       )}
