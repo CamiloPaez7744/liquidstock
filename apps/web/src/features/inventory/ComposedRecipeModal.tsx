@@ -9,6 +9,7 @@ import {
   type PresentationGroup,
 } from "@liquistock/domain";
 import { apiFetch } from "../../infrastructure/api/api-client.js";
+import { ImageCropModal } from "../../shared/components/ImageCropModal.js";
 import {
   BeerBottleIcon,
   type ProductIconToken,
@@ -481,6 +482,7 @@ export function ComposedRecipeModal({
   const [newCategoryName, setNewCategoryName] = useState(matchCat ? "" : first.suggestedCategory);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [pendingPhotoFile, setPendingPhotoFile] = useState<File | null>(null);
   const [ingredients, setIngredients] = useState<DraftIngredient[]>(() =>
     buildDraftsFromPreset(first, inventoryItems),
   );
@@ -708,7 +710,8 @@ export function ComposedRecipeModal({
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) void handleUploadPhoto(f);
+                    e.target.value = "";
+                    if (f) setPendingPhotoFile(f);
                   }}
                 />
               </label>
@@ -959,6 +962,19 @@ export function ComposedRecipeModal({
           </button>
         </div>
       </div>
+      {pendingPhotoFile && (
+        <ImageCropModal
+          file={pendingPhotoFile}
+          title="Ajustar Foto de la Receta"
+          defaultAspect="1:1"
+          defaultFitMode="cover"
+          onCancel={() => setPendingPhotoFile(null)}
+          onConfirm={async (cropped) => {
+            await handleUploadPhoto(cropped);
+            setPendingPhotoFile(null);
+          }}
+        />
+      )}
     </div>
   );
 }

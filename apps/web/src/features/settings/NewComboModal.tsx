@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Beer, Handshake, ImagePlus, Plus, Trash2, X } from "lucide-react";
 import type { Ally, DisplayUnit, InventoryItem, MenuCategory } from "@liquistock/domain";
 import { apiFetch } from "../../infrastructure/api/api-client.js";
+import { ImageCropModal } from "../../shared/components/ImageCropModal.js";
 import { formatCOP } from "../../shared/lib/format.js";
 import { haptics } from "../../shared/lib/haptics.js";
 
@@ -40,6 +41,7 @@ export function NewComboModal({
   const [newCategoryName, setNewCategoryName] = useState("Combos Especiales");
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [pendingPhotoFile, setPendingPhotoFile] = useState<File | null>(null);
 
   const [ingredients, setIngredients] = useState<IngredientDraft[]>(
     defaultInv
@@ -196,7 +198,8 @@ export function NewComboModal({
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) void handleUploadPhoto(f);
+                    e.target.value = "";
+                    if (f) setPendingPhotoFile(f);
                   }}
                 />
               </label>
@@ -484,6 +487,19 @@ export function NewComboModal({
           </button>
         </div>
       </div>
+      {pendingPhotoFile && (
+        <ImageCropModal
+          file={pendingPhotoFile}
+          title="Ajustar Foto del Combo"
+          defaultAspect="1:1"
+          defaultFitMode="cover"
+          onCancel={() => setPendingPhotoFile(null)}
+          onConfirm={async (cropped) => {
+            await handleUploadPhoto(cropped);
+            setPendingPhotoFile(null);
+          }}
+        />
+      )}
     </div>
   );
 }
