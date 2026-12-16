@@ -12,6 +12,7 @@ import {
 } from "../../../infrastructure/auth/auth-guard.js";
 import { verifySecret } from "../../../infrastructure/auth/crypto.js";
 import { db, withTransaction } from "../../../infrastructure/db/pool.js";
+import { uncorkSealedToOpen } from "../../../infrastructure/db/uncork-inventory.js";
 import { branchHub } from "../../../infrastructure/realtime/branch-hub.js";
 import {
   boundedMoneyNonNegSchema,
@@ -68,6 +69,8 @@ const createInventoryItemSchema = z
     baseUnit: z.enum(["ml", "g", "unit"]),
     initialStockBase: boundedQtyNonNegSchema.default(0),
     initialTotalCost: boundedMoneyNonNegSchema.default(0),
+    /** Optional unit cost per 1 base unit (ml/g/unit) so reference cost is saved even when initialStockBase is 0 */
+    initialUnitCostBase: boundedMoneyNonNegSchema.optional(),
     minStockBase: boundedQtyNonNegSchema.default(0),
     defaultPourLossPercent: z.number().finite().min(0).max(100).default(0),
     isKeg: z.boolean().default(false),
@@ -257,7 +260,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       const avgUnitCost =
         d.initialStockBase > 0 && d.initialTotalCost > 0
           ? d.initialTotalCost / d.initialStockBase
-          : 0;
+          : (d.initialUnitCostBase ?? 0);
 
       await client.query(
         `INSERT INTO inventory_items
@@ -293,6 +296,12 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
         if (isDef || !defaultPurchasePresId) {
           defaultPurchasePresId = ppId;
         }
+        const derivedFormatCost =
+          pp.lastPurchaseCost !== undefined && pp.lastPurchaseCost !== null && pp.lastPurchaseCost > 0
+            ? pp.lastPurchaseCost
+            : avgUnitCost > 0
+              ? Math.round(avgUnitCost * pp.factorToBase * 100) / 100
+              : null;
         await client.query(
           `INSERT INTO purchase_presentations (id, inventory_item_id, name, factor_to_base, last_purchase_cost, is_default)
            VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -301,7 +310,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
             itemId,
             pp.name.trim(),
             pp.factorToBase,
-            pp.lastPurchaseCost ?? null,
+            derivedFormatCost,
             isDef,
           ],
         );
@@ -525,6 +534,10 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
         defaultPourLossPercent: z.number().finite().min(0).max(100).optional(),
         isKeg: z.boolean().optional(),
         avgUnitCostBase: boundedMoneyNonNegSchema.optional(),
+        containerLabel: z.string().trim().max(60).optional().nullable(),
+        containerVolumeBase: boundedQtyPositiveSchema.optional().nullable(),
+        uncorkSourceItemId: z.string().uuid().optional().nullable(),
+        autoUncork: z.boolean().optional(),
         syncLinkedProductName: z.boolean().optional(),
       })
       .safeParse(request.body);
@@ -538,6 +551,9 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
 
     const d = parsed.data;
     const hasSku = Object.prototype.hasOwnProperty.call(d, "sku");
+    const hasContainerLabel = Object.prototype.hasOwnProperty.call(d, "containerLabel");
+    const hasContainerVol = Object.prototype.hasOwnProperty.call(d, "containerVolumeBase");
+    const hasUncorkSource = Object.prototype.hasOwnProperty.call(d, "uncorkSourceItemId");
     try {
       const updated = await withTransaction(async (client) => {
         const res = await client.query<{ id: string; name: string }>(
@@ -548,6 +564,10 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
                default_pour_loss_pct = COALESCE($7, default_pour_loss_pct),
                is_keg = COALESCE($8, is_keg),
                avg_unit_cost_base = COALESCE($9, avg_unit_cost_base),
+               container_label = CASE WHEN $10::boolean THEN $11 ELSE container_label END,
+               container_volume_base = CASE WHEN $12::boolean THEN $13 ELSE container_volume_base END,
+               uncork_source_item_id = CASE WHEN $14::boolean THEN $15::uuid ELSE uncork_source_item_id END,
+               auto_uncork = COALESCE($16, auto_uncork),
                updated_at = now()
            WHERE id = $1 AND branch_id = $2 AND is_active = true
            RETURNING id, name`,
@@ -561,6 +581,13 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
             d.defaultPourLossPercent ?? null,
             d.isKeg ?? null,
             d.avgUnitCostBase ?? null,
+            hasContainerLabel,
+            hasContainerLabel ? (d.containerLabel?.trim() || null) : null,
+            hasContainerVol,
+            hasContainerVol ? (d.containerVolumeBase ?? null) : null,
+            hasUncorkSource,
+            hasUncorkSource ? (d.uncorkSourceItemId ?? null) : null,
+            d.autoUncork ?? null,
           ],
         );
         if (!res.rows[0]) return null;
@@ -1128,6 +1155,24 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
         [d.inventoryItemId, nextStock, nextAvgCost],
       );
 
+      // Remember exact per-pack purchase cost for auto-calculating future restocks!
+      if (
+        d.movementType === "purchase" &&
+        d.presentationId &&
+        d.presentationUnits &&
+        d.presentationUnits > 0 &&
+        d.totalCost !== undefined &&
+        d.totalCost > 0
+      ) {
+        const perPackCost = Math.round((d.totalCost / d.presentationUnits) * 100) / 100;
+        await client.query(
+          `UPDATE purchase_presentations
+           SET last_purchase_cost = $2
+           WHERE id = $1 AND inventory_item_id = $3`,
+          [d.presentationId, perPackCost, d.inventoryItemId],
+        );
+      }
+
       const ledgerId = generateUuidV7();
       await client.query(
         `INSERT INTO inventory_ledger (
@@ -1383,5 +1428,477 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       limit,
       hasMore: offset + res.rows.length < total,
     };
+  });
+
+  // Create ONE master POS product with independent per-container sub-stocks (e.g. Media / Botella / Litro)
+  // plus optional open bar pool (ml) for Shots/Tragos with manual & auto-uncork + optional extra mixers!
+  const multiContainerExtraRecipeSchema = z.object({
+    inventoryItemId: z.string().uuid(),
+    displayUnit: z.enum(["ml", "oz", "L", "g", "kg", "unit"]),
+    displayQuantity: boundedQtyPositiveSchema,
+    pourLossPercent: z.number().finite().min(0).max(100).default(0),
+    fixedLossBase: z.number().finite().min(0).max(100_000).default(0),
+  });
+
+  const multiContainerEntrySchema = z.object({
+    containerLabel: z.string().trim().min(1).max(80),
+    presentationGroup: presentationGroupEnum.default("botella"),
+    salePrice: boundedMoneyNonNegSchema,
+    containerVolumeMl: boundedQtyPositiveSchema.optional().nullable(),
+    initialStockUnits: boundedQtyNonNegSchema.default(0),
+    initialTotalCost: boundedMoneyNonNegSchema.default(0),
+    unitPurchaseCost: boundedMoneyNonNegSchema.optional(),
+    minStockUnits: boundedQtyNonNegSchema.default(0),
+    purchaseFormats: z.array(purchasePresentationInputSchema).optional(),
+    extraRecipes: z.array(multiContainerExtraRecipeSchema).optional(),
+  });
+
+  const multiContainerProductSchema = z
+    .object({
+      productName: z.string().trim().min(1).max(120),
+      categoryId: z.string().uuid().optional(),
+      newCategoryName: z.string().trim().min(1).max(60).optional(),
+      imageUrl: safeImageUrlSchema.optional().nullable(),
+      editionTag: z.string().trim().max(32).optional().nullable(),
+      isAvailable: z.boolean().default(true),
+      containers: z.array(multiContainerEntrySchema).min(1),
+      shotsPool: z
+        .object({
+          enabled: z.boolean().default(false),
+          initialOpenMl: boundedQtyNonNegSchema.default(0),
+          minOpenMl: boundedQtyNonNegSchema.default(150),
+          defaultPourLossPercent: z.number().finite().min(0).max(100).default(2),
+          autoUncork: z.boolean().default(true),
+          preferredContainerIndex: z.number().int().min(0).optional(),
+          presentations: z.array(quickMenuPresentationSchema).default([]),
+        })
+        .optional(),
+    })
+    .merge(purchaseFinanceSchema);
+
+  app.post(
+    "/api/v1/branches/:branchId/inventory/multi-container-product",
+    async (request, reply) => {
+      const { branchId } = request.params as { branchId: string };
+      if (!requireValidUuid(reply, branchId, "Sucursal")) return;
+      const auth = await requireBranchModulePermission(request, reply, branchId, "inventory", "edit");
+      if (!auth) return;
+
+      const parsed = multiContainerProductSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({
+          error: "INVALID_MULTI_CONTAINER_PRODUCT",
+          message: "Verifica el nombre, envases y precios del producto.",
+          issues: parsed.error.issues,
+        });
+      }
+
+      const d = parsed.data;
+      const productId = generateUuidV7();
+      let createdCategoryId: string | null = null;
+      const createdContainerItemIds: string[] = [];
+      let openPoolItemId: string | null = null;
+
+      try {
+        await withTransaction(async (client) => {
+          // 1) Resolve or create category
+          let catId = d.categoryId;
+          if (!catId && d.newCategoryName?.trim()) {
+            const existingCat = await client.query<{ id: string }>(
+              `SELECT id FROM categories WHERE branch_id = $1 AND LOWER(name) = LOWER($2) LIMIT 1`,
+              [branchId, d.newCategoryName.trim()],
+            );
+            if (existingCat.rows[0]) {
+              catId = existingCat.rows[0].id;
+            } else {
+              catId = generateUuidV7();
+              createdCategoryId = catId;
+              await client.query(
+                `INSERT INTO categories (id, branch_id, name, color_token, sort_order)
+                 VALUES ($1, $2, $3, 'amber', (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM categories WHERE branch_id = $2))`,
+                [catId, branchId, d.newCategoryName.trim()],
+              );
+            }
+          }
+          if (!catId) {
+            const firstCat = await client.query<{ id: string }>(
+              `SELECT id FROM categories WHERE branch_id = $1 ORDER BY sort_order ASC LIMIT 1`,
+              [branchId],
+            );
+            if (firstCat.rows[0]) {
+              catId = firstCat.rows[0].id;
+            } else {
+              catId = generateUuidV7();
+              createdCategoryId = catId;
+              await client.query(
+                `INSERT INTO categories (id, branch_id, name, color_token, sort_order)
+                 VALUES ($1, $2, 'Licores', 'amber', 1)`,
+                [catId, branchId],
+              );
+            }
+          }
+
+          // 2) Create ONE master POS product
+          await client.query(
+            `INSERT INTO menu_products
+               (id, branch_id, category_id, name, short_label, image_url, edition_tag, product_kind, is_available, sort_order)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'standard', $8,
+                     (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM menu_products WHERE branch_id = $2))`,
+            [
+              productId,
+              branchId,
+              catId,
+              d.productName,
+              d.productName.slice(0, 18),
+              d.imageUrl ?? null,
+              d.editionTag?.trim() || null,
+              d.isAvailable,
+            ],
+          );
+
+          let sortOrder = 0;
+          const totalInitialPurchaseCost = d.containers.reduce(
+            (sum, c) => sum + (c.initialStockUnits > 0 ? c.initialTotalCost : 0),
+            0,
+          );
+          let remainingPaidAllocation =
+            d.paymentStatus === "partial" ? Math.max(0, d.paidAmount ?? 0) : 0;
+
+          // 3) Create independent inventory_item + purchase_presentations + menu presentation for each container
+          for (const cont of d.containers) {
+            const invItemId = generateUuidV7();
+            createdContainerItemIds.push(invItemId);
+            const avgUnitCost =
+              cont.initialStockUnits > 0 && cont.initialTotalCost > 0
+                ? cont.initialTotalCost / cont.initialStockUnits
+                : (cont.unitPurchaseCost ?? 0);
+            const fullInvName = `${d.productName} · ${cont.containerLabel}`;
+
+            await client.query(
+              `INSERT INTO inventory_items
+                 (id, branch_id, name, base_unit, current_stock_base, min_stock_base,
+                  avg_unit_cost_base, default_pour_loss_pct, is_keg,
+                  parent_product_id, container_label, container_volume_base, auto_uncork)
+               VALUES ($1, $2, $3, 'unit', $4, $5, $6, 0, false, $7, $8, $9, false)`,
+              [
+                invItemId,
+                branchId,
+                fullInvName,
+                cont.initialStockUnits,
+                cont.minStockUnits,
+                avgUnitCost,
+                productId,
+                cont.containerLabel,
+                cont.containerVolumeMl ?? null,
+              ],
+            );
+
+            // Purchase formats (default Unidad x1 + any boxes)
+            const formats =
+              cont.purchaseFormats && cont.purchaseFormats.length > 0
+                ? cont.purchaseFormats
+                : [{ name: `Unidad (${cont.containerLabel})`, factorToBase: 1, isDefault: true }];
+            for (let i = 0; i < formats.length; i++) {
+              const pf = formats[i]!;
+              await client.query(
+                `INSERT INTO purchase_presentations
+                   (id, inventory_item_id, name, factor_to_base, last_purchase_cost, is_default)
+                 VALUES ($1, $2, $3, $4, $5, $6)`,
+                [
+                  generateUuidV7(),
+                  invItemId,
+                  pf.name.trim(),
+                  pf.factorToBase,
+                  pf.lastPurchaseCost ??
+                    (avgUnitCost > 0
+                      ? Math.round(avgUnitCost * pf.factorToBase * 100) / 100
+                      : null),
+                  pf.isDefault ?? i === 0,
+                ],
+              );
+            }
+
+            if (cont.initialStockUnits > 0) {
+              const ledgerId = generateUuidV7();
+              await client.query(
+                `INSERT INTO inventory_ledger (
+                   id, branch_id, inventory_item_id, movement_type,
+                   quantity_delta_base, nominal_qty_base, pour_loss_qty_base,
+                   stock_after_base, unit_cost_base, reference_type, reason, created_by, idempotency_key
+                 ) VALUES ($1, $2, $3, 'purchase', $4, $4, 0, $4, $5, 'purchase', 'Stock inicial por envase', $6, $7)`,
+                [
+                  ledgerId,
+                  branchId,
+                  invItemId,
+                  cont.initialStockUnits,
+                  avgUnitCost,
+                  auth.userId,
+                  generateUuidV7(),
+                ],
+              );
+
+              if (cont.initialTotalCost > 0 && d.paymentStatus !== "none") {
+                let paidForThis = d.paidAmount;
+                if (d.paymentStatus === "partial" && totalInitialPurchaseCost > 0) {
+                  paidForThis = Math.min(cont.initialTotalCost, remainingPaidAllocation);
+                  remainingPaidAllocation = Math.max(0, remainingPaidAllocation - paidForThis);
+                }
+                await recordPurchaseFinancialImpact(client, {
+                  branchId,
+                  userId: auth.userId,
+                  inventoryItemId: invItemId,
+                  itemName: fullInvName,
+                  ledgerId,
+                  totalCost: cont.initialTotalCost,
+                  paymentStatus: d.paymentStatus,
+                  paymentMethodId: d.paymentMethodId,
+                  paidAmount: paidForThis,
+                  supplierName: d.supplierName,
+                  reason: `Compra inicial: ${fullInvName}`,
+                });
+              }
+            }
+
+            // Create POS presentation linked to THIS container's stock (+ optional mixers!)
+            const presId = generateUuidV7();
+            await client.query(
+              `INSERT INTO product_presentations
+                 (id, branch_id, menu_product_id, name, short_label, presentation_group, sale_price, sort_order)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+              [
+                presId,
+                branchId,
+                productId,
+                cont.containerLabel,
+                cont.containerLabel.slice(0, 14),
+                cont.presentationGroup,
+                cont.salePrice,
+                sortOrder++,
+              ],
+            );
+
+            await client.query(
+              `INSERT INTO presentation_recipes
+                 (id, presentation_id, inventory_item_id, display_unit, display_quantity, quantity_base, pour_loss_percent, fixed_loss_base)
+               VALUES ($1, $2, $3, 'unit', 1, 1, 0, 0)`,
+              [generateUuidV7(), presId, invItemId],
+            );
+
+            // Optional extra mixers/companions included in this presentation (e.g. Botella + 2 Sodas)
+            for (const extra of cont.extraRecipes ?? []) {
+              const extraInvRes = await client.query<{ base_unit: BaseUnit }>(
+                `SELECT base_unit FROM inventory_items WHERE id = $1 AND branch_id = $2`,
+                [extra.inventoryItemId, branchId],
+              );
+              const extraUnit = extraInvRes.rows[0]?.base_unit;
+              if (!extraUnit) throw new Error("EXTRA_INGREDIENT_NOT_FOUND");
+              const qtyBase = convertToBaseUnit(extra.displayQuantity, extra.displayUnit, extraUnit);
+              await client.query(
+                `INSERT INTO presentation_recipes
+                   (id, presentation_id, inventory_item_id, display_unit, display_quantity, quantity_base, pour_loss_percent, fixed_loss_base)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+                [
+                  generateUuidV7(),
+                  presId,
+                  extra.inventoryItemId,
+                  extra.displayUnit,
+                  extra.displayQuantity,
+                  qtyBase,
+                  extra.pourLossPercent,
+                  extra.fixedLossBase,
+                ],
+              );
+            }
+          }
+
+          // 4) Optional open bar pool (ml) for Shots / Tragos / Cócteles
+          if (d.shotsPool?.enabled) {
+            openPoolItemId = generateUuidV7();
+            const prefIdx = d.shotsPool.preferredContainerIndex;
+            const preferredSourceId =
+              prefIdx !== undefined && createdContainerItemIds[prefIdx]
+                ? createdContainerItemIds[prefIdx]!
+                : (createdContainerItemIds[createdContainerItemIds.length - 1] ?? null);
+
+            // Estimate initial cost per ml from preferred container if available
+            const prefCont =
+              prefIdx !== undefined ? d.containers[prefIdx] : d.containers[d.containers.length - 1];
+            const estUnitCostMl =
+              prefCont &&
+              prefCont.initialStockUnits > 0 &&
+              prefCont.initialTotalCost > 0 &&
+              (prefCont.containerVolumeMl ?? 0) > 0
+                ? prefCont.initialTotalCost / prefCont.initialStockUnits / prefCont.containerVolumeMl!
+                : 0;
+
+            const openName = `${d.productName} · Barra / Abierto`;
+            await client.query(
+              `INSERT INTO inventory_items
+                 (id, branch_id, name, base_unit, current_stock_base, min_stock_base,
+                  avg_unit_cost_base, default_pour_loss_pct, is_keg,
+                  parent_product_id, container_label, uncork_source_item_id, auto_uncork)
+               VALUES ($1, $2, $3, 'ml', $4, $5, $6, $7, false, $8, 'Barra / Abierto', $9, $10)`,
+              [
+                openPoolItemId,
+                branchId,
+                openName,
+                d.shotsPool.initialOpenMl,
+                d.shotsPool.minOpenMl,
+                estUnitCostMl,
+                d.shotsPool.defaultPourLossPercent,
+                productId,
+                preferredSourceId,
+                d.shotsPool.autoUncork,
+              ],
+            );
+
+            if (d.shotsPool.initialOpenMl > 0) {
+              await client.query(
+                `INSERT INTO inventory_ledger (
+                   id, branch_id, inventory_item_id, movement_type,
+                   quantity_delta_base, nominal_qty_base, pour_loss_qty_base,
+                   stock_after_base, unit_cost_base, reference_type, reason, created_by, idempotency_key
+                 ) VALUES ($1, $2, $3, 'purchase', $4, $4, 0, $4, $5, 'purchase', 'Saldo inicial abierto en barra', $6, $7)`,
+                [
+                  generateUuidV7(),
+                  branchId,
+                  openPoolItemId,
+                  d.shotsPool.initialOpenMl,
+                  estUnitCostMl,
+                  auth.userId,
+                  generateUuidV7(),
+                ],
+              );
+            }
+
+            for (const sp of d.shotsPool.presentations) {
+              const presId = generateUuidV7();
+              const qtyBase = convertToBaseUnit(sp.displayQuantity, sp.displayUnit, "ml");
+              await client.query(
+                `INSERT INTO product_presentations
+                   (id, branch_id, menu_product_id, name, short_label, presentation_group, sale_price, sort_order)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+                [
+                  presId,
+                  branchId,
+                  productId,
+                  sp.name,
+                  sp.name.slice(0, 14),
+                  sp.presentationGroup,
+                  sp.salePrice,
+                  sortOrder++,
+                ],
+              );
+              await client.query(
+                `INSERT INTO presentation_recipes
+                   (id, presentation_id, inventory_item_id, display_unit, display_quantity, quantity_base, pour_loss_percent, fixed_loss_base)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+                [
+                  generateUuidV7(),
+                  presId,
+                  openPoolItemId,
+                  sp.displayUnit,
+                  sp.displayQuantity,
+                  qtyBase,
+                  sp.pourLossPercent,
+                  sp.fixedLossBase,
+                ],
+              );
+            }
+          }
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === "EXTRA_INGREDIENT_NOT_FOUND") {
+          return reply.status(400).send({
+            error: "EXTRA_INGREDIENT_NOT_FOUND",
+            message: "Uno de los mezcladores/acompañamientos seleccionados no existe en inventario.",
+          });
+        }
+        throw err;
+      }
+
+      branchHub.broadcast({
+        type: "INVENTORY_UPDATED",
+        branchId,
+        originDeviceId: "admin",
+        timestamp: new Date().toISOString(),
+        payload: { createdProductId: productId, createdContainerItemIds, openPoolItemId },
+      });
+      branchHub.broadcast({
+        type: "CATALOG_UPDATED",
+        branchId,
+        originDeviceId: "admin",
+        timestamp: new Date().toISOString(),
+        payload: { createdProductId: productId, createdCategoryId },
+      });
+
+      return reply.status(201).send({
+        createdProductId: productId,
+        createdCategoryId,
+        containerItemIds: createdContainerItemIds,
+        openPoolItemId,
+      });
+    },
+  );
+
+  // Manual "Destapar a Barra" — converts N sealed containers (unit) into open bar stock (ml)
+  app.post("/api/v1/branches/:branchId/inventory/uncork", async (request, reply) => {
+    const { branchId } = request.params as { branchId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal")) return;
+    const auth = await requireBranchModulePermission(request, reply, branchId, "inventory", "edit");
+    if (!auth) return;
+
+    const parsed = z
+      .object({
+        sourceItemId: z.string().uuid(),
+        targetOpenItemId: z.string().uuid(),
+        units: z.number().int().min(1).max(100).default(1),
+        reason: z.string().trim().max(120).optional(),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: "INVALID_UNCORK_REQUEST",
+        message: "Selecciona un envase sellado y la cantidad a destapar.",
+        issues: parsed.error.issues,
+      });
+    }
+
+    try {
+      const result = await withTransaction(async (client) =>
+        uncorkSealedToOpen(client, {
+          branchId,
+          sourceItemId: parsed.data.sourceItemId,
+          targetOpenItemId: parsed.data.targetOpenItemId,
+          units: parsed.data.units,
+          createdBy: auth.userId,
+          reasonPrefix: parsed.data.reason?.trim() || "Destape manual a barra",
+        }),
+      );
+
+      branchHub.broadcast({
+        type: "INVENTORY_UPDATED",
+        branchId,
+        originDeviceId: "admin",
+        timestamp: new Date().toISOString(),
+        payload: { ...result },
+      });
+
+      return reply.status(201).send(result);
+    } catch (err) {
+      const code = err instanceof Error ? err.message : "UNCORK_FAILED";
+      const friendly: Record<string, string> = {
+        UNCORK_SOURCE_NOT_FOUND: "El envase sellado no existe o está inactivo.",
+        UNCORK_TARGET_NOT_FOUND: "El saldo abierto de barra no existe.",
+        UNCORK_SOURCE_MUST_BE_UNIT: "El origen del destape debe manejarse por unidades (envases).",
+        UNCORK_TARGET_MUST_BE_ML: "El destino del destape debe manejarse en ml (Barra / Abierto).",
+        UNCORK_SOURCE_MISSING_VOLUME: "Configura primero el contenido en ml de este envase.",
+        UNCORK_INSUFFICIENT_SEALED_STOCK: "No hay suficientes envases sellados en stock para destapar.",
+      };
+      if (friendly[code]) {
+        return reply.status(400).send({ error: code, message: friendly[code] });
+      }
+      throw err;
+    }
   });
 }

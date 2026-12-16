@@ -1,11 +1,16 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { generateUuidV7 } from "@liquistock/domain";
+import {
+  calculatePaymentMethodFee,
+  generateUuidV7,
+  type PaymentFeeType,
+} from "@liquistock/domain";
 import {
   requireBranchModulePermission,
   requireOrgAdmin,
 } from "../../../infrastructure/auth/auth-guard.js";
 import { db, withTransaction } from "../../../infrastructure/db/pool.js";
+import { recordPaymentFeeLedgerEntries } from "../../../infrastructure/db/finance-categories.js";
 import { branchHub } from "../../../infrastructure/realtime/branch-hub.js";
 import {
   boundedMoneyPositiveSchema,
@@ -96,26 +101,41 @@ export async function registerPhase3OperationsRoutes(app: FastifyInstance) {
         const shiftId = shiftRes.rows[0]?.id;
         if (!shiftId) throw new Error("NO_OPEN_SHIFT");
 
-        const pmRes = await client.query(
-          `SELECT 1 FROM payment_methods WHERE id = $1 AND branch_id = $2 AND is_active = true`,
+        const pmRes = await client.query<{
+          name: string;
+          fee_type: PaymentFeeType;
+          fee_percent: string;
+          fee_fixed_amount: string;
+        }>(
+          `SELECT name,
+                  COALESCE(fee_type, 'none') AS fee_type,
+                  COALESCE(fee_percent, 0)::text AS fee_percent,
+                  COALESCE(fee_fixed_amount, 0)::text AS fee_fixed_amount
+           FROM payment_methods WHERE id = $1 AND branch_id = $2 AND is_active = true`,
           [d.paymentMethodId, branchId],
         );
-        if (pmRes.rows.length === 0) throw new Error("INVALID_PAYMENT_METHOD");
+        const pmRow = pmRes.rows[0];
+        if (!pmRow) throw new Error("INVALID_PAYMENT_METHOD");
 
         const paymentId = generateUuidV7();
         const ledgerId = generateUuidV7();
         const appliedAmount = Math.min(d.amount, currentDebt);
         const nextDebt = Math.max(0, Math.round((currentDebt - appliedAmount) * 100) / 100);
+        const feeCalc = calculatePaymentMethodFee(appliedAmount, {
+          feeType: pmRow.fee_type,
+          feePercent: Number(pmRow.fee_percent ?? "0"),
+          feeFixedAmount: Number(pmRow.fee_fixed_amount ?? "0"),
+        });
 
         await client.query(
           `INSERT INTO payments (
              id, branch_id, cash_shift_id, sub_account_id, customer_id,
-             payment_method_id, payment_purpose, amount, received_by,
+             payment_method_id, payment_purpose, amount, fee_amount, received_by,
              reference_code, idempotency_key
            ) VALUES (
              $1, $2, $3, NULL, $4,
-             $5, 'credit_repayment', $6, $7,
-             $8, $1
+             $5, 'credit_repayment', $6, $7, $8,
+             $9, $1
            )`,
           [
             paymentId,
@@ -124,10 +144,24 @@ export async function registerPhase3OperationsRoutes(app: FastifyInstance) {
             customerId,
             d.paymentMethodId,
             appliedAmount,
+            feeCalc.feeAmount,
             auth.userId,
             d.notes?.trim() || "Abono a cartera",
           ],
         );
+
+        if (feeCalc.feeAmount > 0) {
+          await recordPaymentFeeLedgerEntries(client, {
+            branchId,
+            cashShiftId: shiftId,
+            paymentId,
+            paymentMethodId: d.paymentMethodId,
+            paymentMethodName: pmRow.name,
+            feeAmount: feeCalc.feeAmount,
+            contextLabel: `Abono ${cust.full_name}`,
+            userId: auth.userId,
+          });
+        }
 
         await client.query(`UPDATE customers SET current_debt = $2, updated_at = now() WHERE id = $1`, [
           customerId,
@@ -344,6 +378,10 @@ export async function registerPhase3OperationsRoutes(app: FastifyInstance) {
               cs.opening_float::float8 AS "openingFloat",
               COALESCE(cs.expected_opening_float, 0)::float8 AS "expectedOpeningFloat",
               COALESCE(cs.opening_discrepancy, 0)::float8 AS "openingDiscrepancy",
+              COALESCE(cs.opening_by_method, '{}'::jsonb) AS "openingByMethod",
+              COALESCE(cs.opening_discrepancy_alert, false) AS "openingDiscrepancyAlert",
+              COALESCE(cs.closing_by_method, '{}'::jsonb) AS "closingByMethod",
+              COALESCE(cs.closing_discrepancy_alert, false) AS "closingDiscrepancyAlert",
               COALESCE(cs.transfer_to_vault_amount, 0)::float8 AS "transferToVaultAmount",
               cs.closing_cash_left::float8 AS "closingCashLeft",
               cs.total_gross_sales::float8 AS "totalGrossSales",

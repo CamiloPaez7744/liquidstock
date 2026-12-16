@@ -1,5 +1,7 @@
 import {
   buildComboPresentationForExplosion,
+  calculatePaymentMethodFee,
+  comboTemplateMatchesPresentation,
   computeComboTemplatePrice,
   DEFAULT_BRANCH_FEATURE_FLAGS,
   evaluateCreditRequest,
@@ -8,12 +10,14 @@ import {
   explodePresentationSale,
   formatComboDisplayLabel,
   generateUuidV7,
+  isComboTemplateScheduledAt,
   isPromotionEligibleAt,
   type BranchFeatureFlags,
   type ComboFixedRecipeItem,
   type ComboTemplate,
   type Customer,
   type OfflineSyncCommand,
+  type PaymentFeeType,
   type PresentationGroup,
   type ProductKind,
   type ProductPresentation,
@@ -27,6 +31,8 @@ import type {
 import { SyncRejectionError } from "../../application/sync/process-sync-batch.use-case.js";
 import { isValidUuid, MAX_MONEY } from "../../interfaces/http/validation.js";
 import { type DbClient, withTransaction } from "./pool.js";
+import { recordPaymentFeeLedgerEntries } from "./finance-categories.js";
+import { ensureOpenPoolStockViaAutoUncork } from "./uncork-inventory.js";
 
 const MAX_CLOCK_DRIFT_MS = 24 * 60 * 60 * 1000; // Clamp offline clientHlc to +/-24h of server clock
 
@@ -187,13 +193,14 @@ async function applyPromotionRuleToSubAccount(
     menu_product_id: string;
     presentation_id: string;
     presentation_group_snap: string;
+    presentation_name_snap: string;
     unit_price_snap: string;
     quantity: number;
     discount_amount: string;
   }>(
     options?.skipManualPromoLines
       ? `SELECT oi.id, mp.category_id, oi.menu_product_id, oi.presentation_id,
-                oi.presentation_group_snap, oi.unit_price_snap::text, oi.quantity, oi.discount_amount::text
+                oi.presentation_group_snap, oi.presentation_name_snap, oi.unit_price_snap::text, oi.quantity, oi.discount_amount::text
          FROM order_items oi
          JOIN menu_products mp ON mp.id = oi.menu_product_id
          LEFT JOIN promotion_rules pr ON pr.id = oi.promotion_rule_id
@@ -203,7 +210,7 @@ async function applyPromotionRuleToSubAccount(
            AND (pr.id IS NULL OR pr.application_mode <> 'manual_at_checkout')
          ORDER BY oi.created_at ASC`
       : `SELECT oi.id, mp.category_id, oi.menu_product_id, oi.presentation_id,
-                oi.presentation_group_snap, oi.unit_price_snap::text, oi.quantity, oi.discount_amount::text
+                oi.presentation_group_snap, oi.presentation_name_snap, oi.unit_price_snap::text, oi.quantity, oi.discount_amount::text
          FROM order_items oi
          JOIN menu_products mp ON mp.id = oi.menu_product_id
          WHERE oi.sub_account_id = $1 AND oi.status = 'active' AND oi.adjustment_reason IS NULL
@@ -217,6 +224,7 @@ async function applyPromotionRuleToSubAccount(
     menuProductId: r.menu_product_id,
     presentationId: r.presentation_id,
     presentationGroup: r.presentation_group_snap as PresentationGroup,
+    presentationName: r.presentation_name_snap,
     unitPrice: Number(r.unit_price_snap),
     quantity: r.quantity,
   }));
@@ -791,6 +799,8 @@ export class PostgresSyncRepository implements ISyncRepository {
             ...(pres.feature_flags ?? {}),
           };
 
+          const clock = getBranchClock(command.clientHlc, pres.timezone ?? "America/Bogota");
+
           // Optional unified Combo Template (dynamic category or specific product + ally and/or house stock food)
           let comboTemplate: ComboTemplate | null = null;
           if (comboTemplateId) {
@@ -802,6 +812,7 @@ export class PostgresSyncRepository implements ISyncRepository {
               scope_type: "category" | "product";
               target_id: string;
               presentation_group: PresentationGroup;
+              presentation_name: string | null;
               base_quantity: number;
               companion_type: "ally" | "house" | "both";
               pricing_mode: "fixed_price" | "add_on_price";
@@ -809,39 +820,67 @@ export class PostgresSyncRepository implements ISyncRepository {
               ally_id: string | null;
               ally_payout_amount: string;
               fixed_recipes: ComboFixedRecipeItem[] | null;
+              event_tag: string | null;
+              valid_from: string | null;
+              valid_until: string | null;
+              days_of_week: number[] | null;
+              start_time: string | null;
+              end_time: string | null;
               is_active: boolean;
             }>(
               `SELECT id, branch_id, name, short_label, scope_type, target_id, presentation_group,
-                      base_quantity, companion_type, pricing_mode, price_value::text,
+                      presentation_name, base_quantity, companion_type, pricing_mode, price_value::text,
                       ally_id, ally_payout_amount::text,
-                      COALESCE(fixed_recipes, '[]'::jsonb) AS fixed_recipes, is_active
+                      COALESCE(fixed_recipes, '[]'::jsonb) AS fixed_recipes,
+                      event_tag,
+                      to_char(valid_from, 'YYYY-MM-DD') AS valid_from,
+                      to_char(valid_until, 'YYYY-MM-DD') AS valid_until,
+                      days_of_week,
+                      to_char(start_time, 'HH24:MI') AS start_time,
+                      to_char(end_time, 'HH24:MI') AS end_time,
+                      is_active
                FROM combo_templates
                WHERE id = $1 AND branch_id = $2 AND is_active = true`,
               [comboTemplateId, command.branchId],
             );
             const row = tplRes.rows[0];
             if (row) {
-              const scopeMatches =
-                (row.scope_type === "category" && row.target_id === pres.category_id) ||
-                (row.scope_type === "product" && row.target_id === pres.menu_product_id);
-              if (scopeMatches && row.presentation_group === pres.presentation_group) {
-                comboTemplate = {
-                  id: row.id,
-                  branchId: row.branch_id,
-                  name: row.name,
-                  shortLabel: row.short_label,
-                  scopeType: row.scope_type,
-                  targetId: row.target_id,
-                  presentationGroup: row.presentation_group,
-                  baseQuantity: Math.max(1, Number(row.base_quantity ?? 1)),
-                  companionType: row.companion_type ?? "ally",
-                  pricingMode: row.pricing_mode,
-                  priceValue: Number(row.price_value),
-                  allyId: row.ally_id,
-                  allyPayoutAmount: Number(row.ally_payout_amount),
-                  fixedRecipes: Array.isArray(row.fixed_recipes) ? row.fixed_recipes : [],
-                  isActive: row.is_active,
-                };
+              const candidate: ComboTemplate = {
+                id: row.id,
+                branchId: row.branch_id,
+                name: row.name,
+                shortLabel: row.short_label,
+                scopeType: row.scope_type,
+                targetId: row.target_id,
+                presentationGroup: row.presentation_group,
+                presentationName: row.presentation_name,
+                baseQuantity: Math.max(1, Number(row.base_quantity ?? 1)),
+                companionType: row.companion_type ?? "ally",
+                pricingMode: row.pricing_mode,
+                priceValue: Number(row.price_value),
+                allyId: row.ally_id,
+                allyPayoutAmount: Number(row.ally_payout_amount),
+                fixedRecipes: Array.isArray(row.fixed_recipes) ? row.fixed_recipes : [],
+                eventTag: row.event_tag,
+                validFrom: row.valid_from,
+                validUntil: row.valid_until,
+                daysOfWeek: Array.isArray(row.days_of_week) ? row.days_of_week.map(Number) : null,
+                startTime: row.start_time,
+                endTime: row.end_time,
+                isActive: row.is_active,
+              };
+              const matchesPres = comboTemplateMatchesPresentation(
+                candidate,
+                { id: pres.menu_product_id, categoryId: pres.category_id },
+                { name: pres.name, presentationGroup: pres.presentation_group as PresentationGroup },
+              );
+              const matchesSchedule = isComboTemplateScheduledAt(candidate, {
+                isoDayOfWeek: clock.isoDay,
+                currentTimeHHMM: clock.hhmm,
+                currentDateYYYYMMDD: clock.yyyymmdd,
+              });
+              if (matchesPres && matchesSchedule) {
+                comboTemplate = candidate;
               }
             }
           }
@@ -863,7 +902,6 @@ export class PostgresSyncRepository implements ISyncRepository {
             : Number(pres.ally_payout_amount);
 
           let activeRules: PromotionRule[] = [];
-          const clock = getBranchClock(command.clientHlc, pres.timezone ?? "America/Bogota");
 
           if (!comboTemplate && featureFlags.enablePromotions) {
             activeRules = await loadActiveBranchPromotions(client, command.branchId);
@@ -873,6 +911,7 @@ export class PostgresSyncRepository implements ISyncRepository {
                 menuProductId: pres.menu_product_id,
                 presentationId: pres.id,
                 presentationGroup: pres.presentation_group as PresentationGroup,
+                presentationName: pres.name,
                 unitPrice,
                 quantity,
               },
@@ -959,15 +998,15 @@ export class PostgresSyncRepository implements ISyncRepository {
           });
 
           for (const deduction of explosion.deductions) {
-            const invRow = await client.query<{ current_stock_base: string; avg_unit_cost_base: string }>(
-              `SELECT current_stock_base::text, avg_unit_cost_base::text
-               FROM inventory_items
-               WHERE id = $1
-               FOR UPDATE`,
-              [deduction.inventoryItemId],
-            );
-            const prevStock = Number(invRow.rows[0]?.current_stock_base ?? "0");
-            const avgCost = Number(invRow.rows[0]?.avg_unit_cost_base ?? "0");
+            const { currentStockBase: prevStock, avgUnitCostBase: avgCost } =
+              await ensureOpenPoolStockViaAutoUncork(client, {
+                branchId: command.branchId,
+                inventoryItemId: deduction.inventoryItemId,
+                requiredBase: deduction.totalDeductionBase,
+                createdBy: command.userId,
+                referenceType: "order_item",
+                referenceId: orderItemId,
+              });
             const nextStock = Math.round((prevStock - deduction.totalDeductionBase) * 1000) / 1000;
 
             await client.query(
@@ -1293,13 +1332,29 @@ export class PostgresSyncRepository implements ISyncRepository {
           const referenceCode = payload.referenceCode ? String(payload.referenceCode).slice(0, 120) : null;
 
           // Strictly verify payment method belongs to THIS branch and is active
-          const pmCheck = await client.query(
-            `SELECT 1 FROM payment_methods WHERE id = $1 AND branch_id = $2 AND is_active = true`,
+          const pmCheck = await client.query<{
+            name: string;
+            fee_type: PaymentFeeType;
+            fee_percent: string;
+            fee_fixed_amount: string;
+          }>(
+            `SELECT name,
+                    COALESCE(fee_type, 'none') AS fee_type,
+                    COALESCE(fee_percent, 0)::text AS fee_percent,
+                    COALESCE(fee_fixed_amount, 0)::text AS fee_fixed_amount
+             FROM payment_methods
+             WHERE id = $1 AND branch_id = $2 AND is_active = true`,
             [paymentMethodId, command.branchId],
           );
-          if (pmCheck.rows.length === 0) {
+          const pmRow = pmCheck.rows[0];
+          if (!pmRow) {
             throw new SyncRejectionError("INVALID_PAYMENT_METHOD", "Medio de pago no pertenece a esta sucursal.");
           }
+          const pmFeeConfig = {
+            feeType: pmRow.fee_type,
+            feePercent: Number(pmRow.fee_percent ?? "0"),
+            feeFixedAmount: Number(pmRow.fee_fixed_amount ?? "0"),
+          };
 
           const shiftId = await getActiveCashShiftId(client, command.branchId, command.userId);
 
@@ -1309,11 +1364,12 @@ export class PostgresSyncRepository implements ISyncRepository {
             }
             const sub = await client.query<{
               status: string;
+              label: string | null;
               total_amount: string;
               paid_amount: string;
               credit_amount: string;
             }>(
-              `SELECT status, total_amount::text, paid_amount::text, credit_amount::text
+              `SELECT status, label, total_amount::text, paid_amount::text, credit_amount::text
                FROM sub_accounts WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
               [subAccountId, command.branchId],
             );
@@ -1345,11 +1401,12 @@ export class PostgresSyncRepository implements ISyncRepository {
 
             const appliedAmount = Math.min(amount, remaining);
             if (appliedAmount > 0) {
+              const feeCalc = calculatePaymentMethodFee(appliedAmount, pmFeeConfig);
               await client.query(
                 `INSERT INTO payments (
                    id, branch_id, cash_shift_id, sub_account_id, customer_id,
-                   payment_method_id, payment_purpose, amount, received_by, reference_code, idempotency_key
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                   payment_method_id, payment_purpose, amount, fee_amount, received_by, reference_code, idempotency_key
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
                 [
                   paymentId,
                   command.branchId,
@@ -1359,11 +1416,24 @@ export class PostgresSyncRepository implements ISyncRepository {
                   paymentMethodId,
                   purpose,
                   appliedAmount,
+                  feeCalc.feeAmount,
                   command.userId,
                   referenceCode,
                   command.idempotencyKey,
                 ],
               );
+              if (feeCalc.feeAmount > 0) {
+                await recordPaymentFeeLedgerEntries(client, {
+                  branchId: command.branchId,
+                  cashShiftId: shiftId,
+                  paymentId,
+                  paymentMethodId,
+                  paymentMethodName: pmRow.name,
+                  feeAmount: feeCalc.feeAmount,
+                  contextLabel: subRow.label?.trim() || "Venta POS",
+                  userId: command.userId,
+                });
+              }
             }
 
             const nextPaid = Math.round((prevPaid + appliedAmount) * 100) / 100;
@@ -1388,8 +1458,8 @@ export class PostgresSyncRepository implements ISyncRepository {
             if (!customerId) {
               throw new SyncRejectionError("CUSTOMER_REQUIRED", "customerId es requerido para abonos a cartera.");
             }
-            const custRes = await client.query<{ current_debt: string }>(
-              `SELECT current_debt::text FROM customers WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+            const custRes = await client.query<{ full_name: string; current_debt: string }>(
+              `SELECT full_name, current_debt::text FROM customers WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
               [customerId, command.branchId],
             );
             if (!custRes.rows[0]) {
@@ -1404,12 +1474,13 @@ export class PostgresSyncRepository implements ISyncRepository {
             }
             const appliedAmount = Math.min(amount, prevDebt);
             const nextDebt = Math.max(0, Math.round((prevDebt - appliedAmount) * 100) / 100);
+            const feeCalc = calculatePaymentMethodFee(appliedAmount, pmFeeConfig);
 
             await client.query(
               `INSERT INTO payments (
                  id, branch_id, cash_shift_id, sub_account_id, customer_id,
-                 payment_method_id, payment_purpose, amount, received_by, reference_code, idempotency_key
-               ) VALUES ($1, $2, $3, NULL, $4, $5, 'credit_repayment', $6, $7, $8, $9)`,
+                 payment_method_id, payment_purpose, amount, fee_amount, received_by, reference_code, idempotency_key
+               ) VALUES ($1, $2, $3, NULL, $4, $5, 'credit_repayment', $6, $7, $8, $9, $10)`,
               [
                 paymentId,
                 command.branchId,
@@ -1417,11 +1488,24 @@ export class PostgresSyncRepository implements ISyncRepository {
                 customerId,
                 paymentMethodId,
                 appliedAmount,
+                feeCalc.feeAmount,
                 command.userId,
                 referenceCode,
                 command.idempotencyKey,
               ],
             );
+            if (feeCalc.feeAmount > 0) {
+              await recordPaymentFeeLedgerEntries(client, {
+                branchId: command.branchId,
+                cashShiftId: shiftId,
+                paymentId,
+                paymentMethodId,
+                paymentMethodName: pmRow.name,
+                feeAmount: feeCalc.feeAmount,
+                contextLabel: `Abono ${custRes.rows[0].full_name}`,
+                userId: command.userId,
+              });
+            }
 
             await client.query(
               `UPDATE customers SET current_debt = $2, updated_at = now() WHERE id = $1 AND branch_id = $3`,

@@ -2540,4 +2540,987 @@ describe("LiquiStock End-to-End Integration (SuperAdmin Approval, Multi-Tenant B
     expect(archiveUsedRes.statusCode).toBe(200);
     expect(archiveUsedRes.json().archived).toBe(true);
   });
+
+  it("18. Syncs newly created presentations into Combo Templates and enforces Temporary/Event combo dates", async () => {
+    const bootBefore = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    expect(bootBefore.statusCode).toBe(200);
+    const bootData = bootBefore.json();
+
+    // Ensure an open shift exists for POS sync verification
+    if (!bootData.activeShift) {
+      const openRes = await app.inject({
+        method: "POST",
+        url: `/api/v1/branches/${branchId}/shifts/open`,
+        headers: authHeader(adminToken),
+        payload: { openingFloat: 100000, notes: "Turno E2E #18" },
+      });
+      expect(openRes.statusCode).toBe(201);
+    }
+
+    const ipaProduct = (
+      bootData.menuProducts as Array<{ id: string; categoryId: string; name: string }>
+    ).find((p) => p.name.toLowerCase().includes("ipa")) ?? bootData.menuProducts[0];
+    const existingPres = (
+      bootData.presentations as Array<{
+        id: string;
+        menuProductId: string;
+        name: string;
+        salePrice: number;
+      }>
+    ).find((pr) => pr.menuProductId === ipaProduct.id);
+    const kegItem = (
+      bootData.inventoryItems as Array<{ id: string; baseUnit: string }>
+    ).find((i) => i.baseUnit === "ml") ?? bootData.inventoryItems[0];
+
+    // 1) Create a brand-new custom presentation ("Copa Festival 16oz") on that beer
+    const newPresRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/presentations`,
+      headers: authHeader(adminToken),
+      payload: {
+        menuProductId: ipaProduct.id,
+        name: "Copa Festival 16oz",
+        presentationGroup: "vaso",
+        salePrice: 15000,
+        recipes: [
+          {
+            inventoryItemId: kegItem.id,
+            displayUnit: "ml",
+            displayQuantity: 450,
+            pourLossPercent: 5,
+            fixedLossBase: 10,
+          },
+        ],
+      },
+    });
+    expect(newPresRes.statusCode).toBe(201);
+    const festivalPresId = newPresRes.json().id as string;
+
+    // Today's date in America/Bogota
+    const bogotaParts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Bogota",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date());
+    const todayYYYYMMDD = `${bogotaParts.find((p) => p.type === "year")?.value}-${bogotaParts.find((p) => p.type === "month")?.value}-${bogotaParts.find((p) => p.type === "day")?.value}`;
+
+    // 2) Create an ACTIVE temporary event combo targeting ONLY "Copa Festival 16oz"
+    const activeEventRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/combo-templates`,
+      headers: authHeader(adminToken),
+      payload: {
+        name: "Nachos Festival",
+        shortLabel: "Combo Festival",
+        scopeType: "category",
+        targetId: ipaProduct.categoryId,
+        presentationGroup: "vaso",
+        presentationName: "Copa Festival 16oz",
+        baseQuantity: 1,
+        companionType: "ally",
+        pricingMode: "fixed_price",
+        priceValue: 25000,
+        allyId: null,
+        allyPayoutAmount: 0,
+        eventTag: "Festival",
+        validFrom: todayYYYYMMDD,
+        validUntil: todayYYYYMMDD,
+      },
+    });
+    expect(activeEventRes.statusCode).toBe(201);
+    const activeEventComboId = activeEventRes.json().id as string;
+
+    // 3) Create an EXPIRED event combo targeting "Copa Festival 16oz"
+    const expiredEventRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/combo-templates`,
+      headers: authHeader(adminToken),
+      payload: {
+        name: "Promo Pasada",
+        scopeType: "category",
+        targetId: ipaProduct.categoryId,
+        presentationGroup: "vaso",
+        presentationName: "Copa Festival 16oz",
+        baseQuantity: 1,
+        companionType: "ally",
+        pricingMode: "fixed_price",
+        priceValue: 18000,
+        allyId: null,
+        allyPayoutAmount: 0,
+        eventTag: "Pasado",
+        validFrom: "2020-01-01",
+        validUntil: "2020-01-02",
+      },
+    });
+    expect(expiredEventRes.statusCode).toBe(201);
+    const expiredEventComboId = expiredEventRes.json().id as string;
+
+    // 4) Bootstrap reflects exact presentationName + event schedule fields
+    const bootAfter = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    expect(bootAfter.statusCode).toBe(200);
+    const activeTpl = (
+      bootAfter.json().comboTemplates as Array<{
+        id: string;
+        presentationName: string | null;
+        eventTag: string | null;
+        validFrom: string | null;
+        validUntil: string | null;
+      }>
+    ).find((t) => t.id === activeEventComboId);
+    expect(activeTpl?.presentationName).toBe("Copa Festival 16oz");
+    expect(activeTpl?.eventTag).toBe("Festival");
+    expect(activeTpl?.validFrom).toBe(todayYYYYMMDD);
+    expect(activeTpl?.validUntil).toBe(todayYYYYMMDD);
+
+    // 5) Verify server-side enforcement in ADD_ORDER_ITEM:
+    //    a) Active event combo on "Copa Festival 16oz" -> APPLIED ($25,000, combo)
+    //    b) Active event combo on different presentation -> NOT applied (standard price)
+    //    c) Expired event combo on "Copa Festival 16oz" -> NOT applied ($15,000, standard)
+    const sessId = generateUuidV7();
+    const subId = generateUuidV7();
+    const okItemId = generateUuidV7();
+    const wrongPresItemId = generateUuidV7();
+    const expiredItemId = generateUuidV7();
+
+    const baseMs = Date.now();
+    const syncRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/sync/batch",
+      headers: authHeader(adminToken),
+      payload: {
+        branchId,
+        deviceId: "e2e-18-pos",
+        commands: [
+          {
+            idempotencyKey: generateUuidV7(baseMs),
+            branchId,
+            deviceId: "e2e-18-pos",
+            userId: adminUserId,
+            commandType: "OPEN_TABLE_SESSION",
+            clientHlc: new Date(baseMs).toISOString(),
+            payload: { tableSessionId: sessId, diningTableId: null, subAccountId: subId, label: "Evento 18" },
+          },
+          {
+            idempotencyKey: generateUuidV7(baseMs + 10),
+            branchId,
+            deviceId: "e2e-18-pos",
+            userId: adminUserId,
+            commandType: "ADD_ORDER_ITEM",
+            clientHlc: new Date(baseMs + 10).toISOString(),
+            payload: {
+              orderItemId: okItemId,
+              subAccountId: subId,
+              presentationId: festivalPresId,
+              quantity: 1,
+              comboTemplateId: activeEventComboId,
+            },
+          },
+          {
+            idempotencyKey: generateUuidV7(baseMs + 20),
+            branchId,
+            deviceId: "e2e-18-pos",
+            userId: adminUserId,
+            commandType: "ADD_ORDER_ITEM",
+            clientHlc: new Date(baseMs + 20).toISOString(),
+            payload: {
+              orderItemId: wrongPresItemId,
+              subAccountId: subId,
+              presentationId: existingPres!.id,
+              quantity: 1,
+              comboTemplateId: activeEventComboId,
+            },
+          },
+          {
+            idempotencyKey: generateUuidV7(baseMs + 30),
+            branchId,
+            deviceId: "e2e-18-pos",
+            userId: adminUserId,
+            commandType: "ADD_ORDER_ITEM",
+            clientHlc: new Date(baseMs + 30).toISOString(),
+            payload: {
+              orderItemId: expiredItemId,
+              subAccountId: subId,
+              presentationId: festivalPresId,
+              quantity: 1,
+              comboTemplateId: expiredEventComboId,
+            },
+          },
+        ],
+      },
+    });
+    expect(syncRes.statusCode).toBe(200);
+    expect(
+      (syncRes.json().receipts as Array<{ status: string; errorCode?: string; errorMessage?: string }>).map(
+        (r) => ({ status: r.status, errorCode: r.errorCode, errorMessage: r.errorMessage }),
+      ),
+    ).toEqual([
+      { status: "applied", errorCode: undefined, errorMessage: undefined },
+      { status: "applied", errorCode: undefined, errorMessage: undefined },
+      { status: "applied", errorCode: undefined, errorMessage: undefined },
+      { status: "applied", errorCode: undefined, errorMessage: undefined },
+    ]);
+
+    const bootFinal = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    const orderItems = bootFinal.json().openOrderItems as Array<{
+      id: string;
+      productKindSnap: string;
+      presentationNameSnap: string;
+      lineTotal: number;
+    }>;
+
+    const okLine = orderItems.find((i) => i.id === okItemId);
+    expect(okLine?.productKindSnap).toBe("combo");
+    expect(okLine?.presentationNameSnap).toBe("Combo Festival");
+    expect(okLine?.lineTotal).toBe(25000);
+
+    const wrongPresLine = orderItems.find((i) => i.id === wrongPresItemId);
+    expect(wrongPresLine?.productKindSnap).toBe("standard");
+    expect(wrongPresLine?.lineTotal).toBe(existingPres!.salePrice);
+
+    const expiredLine = orderItems.find((i) => i.id === expiredItemId);
+    expect(expiredLine?.productKindSnap).toBe("standard");
+    expect(expiredLine?.lineTotal).toBe(15000);
+  });
+
+  it("19. Creates ONE master product with independent per-container stocks (Media/Botella/Litro), extra mixers, auto-uncork on Shot sale, and manual uncork", async () => {
+    const bootBefore = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    expect(bootBefore.statusCode).toBe(200);
+    const bootData = bootBefore.json();
+    const existingMixerItem = (
+      bootData.inventoryItems as Array<{ id: string; baseUnit: string }>
+    ).find((i) => i.baseUnit === "unit") ?? bootData.inventoryItems[0];
+
+    const createMultiRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/inventory/multi-container-product`,
+      headers: authHeader(adminToken),
+      payload: {
+        productName: "Aguardiente Antioqueño",
+        newCategoryName: "Licores & Shots",
+        paymentStatus: "none",
+        containers: [
+          {
+            containerLabel: "Media 375ml",
+            presentationGroup: "botella",
+            salePrice: 55000,
+            containerVolumeMl: 375,
+            initialStockUnits: 2,
+            initialTotalCost: 52000,
+            minStockUnits: 1,
+          },
+          {
+            containerLabel: "Botella 750ml",
+            presentationGroup: "botella",
+            salePrice: 105000,
+            containerVolumeMl: 750,
+            initialStockUnits: 0,
+            initialTotalCost: 0,
+            minStockUnits: 1,
+            extraRecipes: existingMixerItem
+              ? [
+                  {
+                    inventoryItemId: existingMixerItem.id,
+                    displayUnit: existingMixerItem.baseUnit === "ml" ? "ml" : existingMixerItem.baseUnit === "g" ? "g" : "unit",
+                    displayQuantity: 1,
+                  },
+                ]
+              : [],
+          },
+          {
+            containerLabel: "Litro 1000ml",
+            presentationGroup: "botella",
+            salePrice: 130000,
+            containerVolumeMl: 1000,
+            initialStockUnits: 1,
+            initialTotalCost: 58000,
+            minStockUnits: 1,
+          },
+        ],
+        shotsPool: {
+          enabled: true,
+          initialOpenMl: 0,
+          minOpenMl: 150,
+          defaultPourLossPercent: 0,
+          autoUncork: true,
+          preferredContainerIndex: 2, // Litro 1000ml preferred for shots
+          presentations: [
+            {
+              name: "Shot 30ml",
+              presentationGroup: "shot",
+              salePrice: 8000,
+              displayUnit: "ml",
+              displayQuantity: 30,
+              pourLossPercent: 0,
+              fixedLossBase: 0,
+            },
+          ],
+        },
+      },
+    });
+    expect(createMultiRes.statusCode).toBe(201);
+    const { createdProductId, containerItemIds, openPoolItemId } = createMultiRes.json() as {
+      createdProductId: string;
+      containerItemIds: string[];
+      openPoolItemId: string;
+    };
+    const [mediaInvId, , litroInvId] = containerItemIds;
+    expect(openPoolItemId).toBeTruthy();
+
+    // Verify bootstrap has 1 master product with 4 presentations and 4 grouped sub-stocks
+    const bootCreated = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    const createdBoot = bootCreated.json();
+    const masterProd = (
+      createdBoot.menuProducts as Array<{ id: string; name: string }>
+    ).find((p) => p.id === createdProductId);
+    expect(masterProd?.name).toBe("Aguardiente Antioqueño");
+
+    const agPresentations = (
+      createdBoot.presentations as Array<{
+        id: string;
+        menuProductId: string;
+        name: string;
+        recipes: Array<{ inventoryItemId: string }>;
+      }>
+    ).filter((pr) => pr.menuProductId === createdProductId);
+    expect(agPresentations).toHaveLength(4);
+
+    const shotPres = agPresentations.find((p) => p.name === "Shot 30ml")!;
+    const botellaPres = agPresentations.find((p) => p.name === "Botella 750ml")!;
+    if (existingMixerItem) {
+      expect(botellaPres.recipes.length).toBe(2); // 1 Botella + 1 extra mixer!
+    }
+
+    // Sell 1 Shot 30ml when open pool is 0ml -> Auto-uncorks preferred Litro 1000ml (1 -> 0 und) and leaves 970ml open!
+    const sessId = generateUuidV7();
+    const subId = generateUuidV7();
+    const baseMs = Date.now() + 100;
+    const shotSaleRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/sync/batch",
+      headers: authHeader(adminToken),
+      payload: {
+        branchId,
+        deviceId: "e2e-19-pos",
+        commands: [
+          {
+            idempotencyKey: generateUuidV7(baseMs),
+            branchId,
+            deviceId: "e2e-19-pos",
+            userId: adminUserId,
+            commandType: "OPEN_TABLE_SESSION",
+            clientHlc: new Date(baseMs).toISOString(),
+            payload: { tableSessionId: sessId, diningTableId: null, subAccountId: subId, label: "Barra 19" },
+          },
+          {
+            idempotencyKey: generateUuidV7(baseMs + 10),
+            branchId,
+            deviceId: "e2e-19-pos",
+            userId: adminUserId,
+            commandType: "ADD_ORDER_ITEM",
+            clientHlc: new Date(baseMs + 10).toISOString(),
+            payload: {
+              orderItemId: generateUuidV7(),
+              subAccountId: subId,
+              presentationId: shotPres.id,
+              quantity: 1,
+            },
+          },
+        ],
+      },
+    });
+    expect(shotSaleRes.statusCode).toBe(200);
+    expect(
+      (shotSaleRes.json().receipts as Array<{ status: string }>).every((r) => r.status === "applied"),
+    ).toBe(true);
+
+    const bootAfterShot = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    const invAfterShot = bootAfterShot.json().inventoryItems as Array<{
+      id: string;
+      currentStockBase: number;
+      avgUnitCostBase: number;
+    }>;
+    expect(invAfterShot.find((i) => i.id === litroInvId)?.currentStockBase).toBe(0); // 1 Litro auto-uncorked!
+    expect(invAfterShot.find((i) => i.id === mediaInvId)?.currentStockBase).toBe(2); // Medias untouched!
+    expect(invAfterShot.find((i) => i.id === openPoolItemId)?.currentStockBase).toBe(970); // 1000 - 30 = 970ml!
+    expect(invAfterShot.find((i) => i.id === openPoolItemId)?.avgUnitCostBase).toBe(58); // 58,000 / 1000ml = 58 COP/ml!
+
+    // Manual "Destapar a Barra" of 1 Media 375ml -> Media goes 2 -> 1 und, Open pool goes 970 -> 1345ml!
+    const manualUncorkRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/inventory/uncork`,
+      headers: authHeader(adminToken),
+      payload: {
+        sourceItemId: mediaInvId,
+        targetOpenItemId: openPoolItemId,
+        units: 1,
+      },
+    });
+    expect(manualUncorkRes.statusCode).toBe(201);
+    expect(manualUncorkRes.json().sourceStockAfter).toBe(1);
+    expect(manualUncorkRes.json().targetStockAfter).toBe(1345);
+
+    // 20) Verify purchase saves per-pack lastPurchaseCost & KPIs return real profitability (% gain/loss), lossRadar, productMargins, and inventoryCapital
+    const bootForPres = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    const mediaPurchasePres = (
+      bootForPres.json().purchasePresentations as Array<{
+        id: string;
+        inventoryItemId: string;
+        factorToBase: number;
+      }>
+    ).find((p) => p.inventoryItemId === mediaInvId && p.factorToBase === 1)!;
+
+    const restockRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/inventory/movements`,
+      headers: authHeader(adminToken),
+      payload: {
+        inventoryItemId: mediaInvId,
+        movementType: "purchase",
+        presentationId: mediaPurchasePres.id,
+        presentationUnits: 3,
+        totalCost: 81000, // 27,000 per Media -> should persist lastPurchaseCost = 27000!
+        reason: "Compra 3x Media",
+        paymentStatus: "none",
+      },
+    });
+    expect(restockRes.statusCode).toBe(201);
+
+    const bootAfterRestock = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    const updatedMediaPres = (
+      bootAfterRestock.json().purchasePresentations as Array<{
+        id: string;
+        lastPurchaseCost: number | null;
+      }>
+    ).find((p) => p.id === mediaPurchasePres.id);
+    expect(updatedMediaPres?.lastPurchaseCost).toBe(27000);
+
+    const kpisRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/kpis?period=monthly`,
+      headers: authHeader(adminToken),
+    });
+    expect(kpisRes.statusCode).toBe(200);
+    const kpisBody = kpisRes.json();
+    expect(kpisBody.profitability.netSales).toBeGreaterThan(0);
+    expect(typeof kpisBody.profitability.grossMarginPct).toBe("number");
+    expect(typeof kpisBody.profitability.netMarginPct).toBe("number");
+    expect(kpisBody.lossRadar).toBeDefined();
+    expect(Array.isArray(kpisBody.productMargins)).toBe(true);
+    expect(kpisBody.productMargins.length).toBeGreaterThan(0);
+    expect(kpisBody.salesByWeekday).toHaveLength(7);
+    expect(kpisBody.inventoryCapital.totalInventoryValue).toBeGreaterThan(0);
+
+    // 21) Payment method commissions (edit existing + create new) + Waiter unpaid tab -> Lista Negra (mandatory phone)
+    // 21a) Edit existing payment method (e.g. Nequi / Datáfono) to configure 3% + $1.000 fee
+    const bootPm = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    const existingNonCashPm = (
+      bootPm.json().paymentMethods as Array<{
+        id: string;
+        name: string;
+        countsAsPhysicalCash: boolean;
+      }>
+    ).find((pm) => !pm.countsAsPhysicalCash)!;
+    expect(existingNonCashPm).toBeTruthy();
+
+    const patchPmFee = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/branches/${branchId}/payment-methods/${existingNonCashPm.id}`,
+      headers: authHeader(adminToken),
+      payload: {
+        feeType: "percentage_plus_fixed",
+        feePercent: 3,
+        feeFixedAmount: 1000,
+      },
+    });
+    expect(patchPmFee.statusCode).toBe(200);
+    expect(patchPmFee.json().feeType).toBe("percentage_plus_fixed");
+    expect(patchPmFee.json().feePercent).toBe(3);
+    expect(patchPmFee.json().feeFixedAmount).toBe(1000);
+
+    // Also create a new fixed-fee Datáfono method
+    const createPmFee = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/payment-methods`,
+      headers: authHeader(adminToken),
+      payload: {
+        name: "Datáfono Fijo",
+        countsAsPhysicalCash: false,
+        feeType: "fixed",
+        feeFixedAmount: 1500,
+      },
+    });
+    expect(createPmFee.statusCode).toBe(201);
+    expect(createPmFee.json().feeType).toBe("fixed");
+    expect(createPmFee.json().feeFixedAmount).toBe(1500);
+
+    // Verify bootstrap returns the configured fee fields
+    const bootPmAfter = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/bootstrap`,
+      headers: authHeader(adminToken),
+    });
+    const editedPmBoot = (
+      bootPmAfter.json().paymentMethods as Array<{
+        id: string;
+        feeType: string;
+        feePercent: number;
+        feeFixedAmount: number;
+      }>
+    ).find((pm) => pm.id === existingNonCashPm.id);
+    expect(editedPmBoot?.feeType).toBe("percentage_plus_fixed");
+    expect(editedPmBoot?.feePercent).toBe(3);
+    expect(editedPmBoot?.feeFixedAmount).toBe(1000);
+
+    // Charge a $55,000 Media (from earlier test) using the edited 3% + $1,000 payment method
+    // Expected fee: 55000 * 3% + 1000 = 1650 + 1000 = 2650!
+    const mediaPres = agPresentations.find((p) => p.name === "Media 375ml")!;
+    expect(mediaPres).toBeTruthy();
+    const feeSessId = generateUuidV7();
+    const feeSubId = generateUuidV7();
+    const feePayId = generateUuidV7();
+    const feeBaseMs = Date.now();
+    const feeSync = await app.inject({
+      method: "POST",
+      url: "/api/v1/sync/batch",
+      headers: authHeader(waiterToken),
+      payload: {
+        branchId,
+        deviceId: "fee-pos",
+        commands: [
+          {
+            idempotencyKey: generateUuidV7(feeBaseMs),
+            branchId,
+            deviceId: "fee-pos",
+            userId: adminUserId,
+            commandType: "OPEN_TABLE_SESSION",
+            clientHlc: new Date(feeBaseMs).toISOString(),
+            payload: { tableSessionId: feeSessId, diningTableId: null, subAccountId: feeSubId, label: "Mesa Datáfono" },
+          },
+          {
+            idempotencyKey: generateUuidV7(feeBaseMs + 10),
+            branchId,
+            deviceId: "fee-pos",
+            userId: adminUserId,
+            commandType: "ADD_ORDER_ITEM",
+            clientHlc: new Date(feeBaseMs + 10).toISOString(),
+            payload: {
+              orderItemId: generateUuidV7(),
+              subAccountId: feeSubId,
+              presentationId: mediaPres.id,
+              quantity: 1,
+            },
+          },
+          {
+            idempotencyKey: generateUuidV7(feeBaseMs + 20),
+            branchId,
+            deviceId: "fee-pos",
+            userId: adminUserId,
+            commandType: "RECORD_PAYMENT",
+            clientHlc: new Date(feeBaseMs + 20).toISOString(),
+            payload: {
+              paymentId: feePayId,
+              subAccountId: feeSubId,
+              paymentMethodId: existingNonCashPm.id,
+              amount: 55000,
+            },
+          },
+        ],
+      },
+    });
+    expect(feeSync.statusCode).toBe(200);
+    expect(feeSync.json().receipts.every((r: { status: string }) => r.status === "applied")).toBe(true);
+
+    const feePayRow = await db.query<{ amount: string; fee_amount: string }>(
+      `SELECT amount::text, fee_amount::text FROM payments WHERE id = $1`,
+      [feePayId],
+    );
+    expect(Number(feePayRow.rows[0]?.amount)).toBe(55000);
+    expect(Number(feePayRow.rows[0]?.fee_amount)).toBe(2650);
+
+    const shiftWithFee = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/shifts/current`,
+      headers: authHeader(adminToken),
+    });
+    expect(shiftWithFee.statusCode).toBe(200);
+    const feeMethodRow = (
+      shiftWithFee.json().activeShift.report.paymentBreakdown as Array<{
+        paymentMethodId: string;
+        feeCollected: number;
+        totalChargedWithFees: number;
+        totalCollected: number;
+      }>
+    ).find((m) => m.paymentMethodId === existingNonCashPm.id);
+    expect(feeMethodRow?.feeCollected).toBeGreaterThanOrEqual(2650);
+    expect(feeMethodRow?.totalChargedWithFees).toBe(
+      (feeMethodRow?.totalCollected ?? 0) + (feeMethodRow?.feeCollected ?? 0),
+    );
+
+    // Verify the payment commission is automatically recorded in Ingresos y Egresos (Libro Financiero)
+    const ledgerAfterFee = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/finance/ledger?period=daily`,
+      headers: authHeader(adminToken),
+    });
+    expect(ledgerAfterFee.statusCode).toBe(200);
+    const ledgerEntries = ledgerAfterFee.json().entries as Array<{
+      entryType: string;
+      direction: string;
+      amount: number;
+      referenceType?: string | null;
+      paymentMethodId: string;
+      description: string;
+      categoryPath?: string | null;
+    }>;
+    const feeIncomeEntry = ledgerEntries.find(
+      (e) =>
+        e.entryType === "extra_income" &&
+        e.referenceType === "payment_fee" &&
+        e.paymentMethodId === existingNonCashPm.id &&
+        e.amount === 2650,
+    );
+    const feeExpenseEntry = ledgerEntries.find(
+      (e) =>
+        e.entryType === "expense" &&
+        e.referenceType === "payment_fee" &&
+        e.paymentMethodId === existingNonCashPm.id &&
+        e.amount === 2650,
+    );
+    expect(feeIncomeEntry).toBeTruthy();
+    expect(feeIncomeEntry?.categoryPath).toContain("Recargos Medios de Pago");
+    expect(feeExpenseEntry).toBeTruthy();
+    expect(feeExpenseEntry?.categoryPath).toContain("Comisiones Medios de Pago");
+
+    // 21b) Waiter CANNOT add to Lista Blanca (still 403), but CAN register an unpaid tab directly
+    // into Lista Negra with MANDATORY phone number!
+    const waiterWhitelistAttempt = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/customers`,
+      headers: authHeader(waiterToken),
+      payload: {
+        fullName: "Intento Lista Blanca",
+        phone: "3005551234",
+        creditStatus: "whitelist_credit",
+      },
+    });
+    expect(waiterWhitelistAttempt.statusCode).toBe(403);
+
+    const blSessId = generateUuidV7();
+    const blSubId = generateUuidV7();
+    const blBaseMs = Date.now() + 100;
+    const blOpenSync = await app.inject({
+      method: "POST",
+      url: "/api/v1/sync/batch",
+      headers: authHeader(waiterToken),
+      payload: {
+        branchId,
+        deviceId: "waiter-pos",
+        commands: [
+          {
+            idempotencyKey: generateUuidV7(blBaseMs),
+            branchId,
+            deviceId: "waiter-pos",
+            userId: adminUserId,
+            commandType: "OPEN_TABLE_SESSION",
+            clientHlc: new Date(blBaseMs).toISOString(),
+            payload: { tableSessionId: blSessId, diningTableId: null, subAccountId: blSubId, label: "Mesa Sin Pago" },
+          },
+          {
+            idempotencyKey: generateUuidV7(blBaseMs + 10),
+            branchId,
+            deviceId: "waiter-pos",
+            userId: adminUserId,
+            commandType: "ADD_ORDER_ITEM",
+            clientHlc: new Date(blBaseMs + 10).toISOString(),
+            payload: {
+              orderItemId: generateUuidV7(),
+              subAccountId: blSubId,
+              presentationId: mediaPres.id,
+              quantity: 1,
+            },
+          },
+        ],
+      },
+    });
+    expect(blOpenSync.statusCode).toBe(200);
+
+    // Reject missing phone!
+    const missingPhoneRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/sub-accounts/${blSubId}/blacklist-debt`,
+      headers: authHeader(waiterToken),
+      payload: {
+        fullName: "Cliente Sin Dinero",
+        phone: "",
+        reason: "No tuvo con qué pagar",
+      },
+    });
+    expect(missingPhoneRes.statusCode).toBe(400);
+    expect(missingPhoneRes.json().error).toBe("INVALID_BLACKLIST_DEBT");
+
+    // Reject too-short phone!
+    const shortPhoneRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/sub-accounts/${blSubId}/blacklist-debt`,
+      headers: authHeader(waiterToken),
+      payload: {
+        fullName: "Cliente Sin Dinero",
+        phone: "12345",
+        reason: "No tuvo con qué pagar",
+      },
+    });
+    expect(shortPhoneRes.statusCode).toBe(400);
+
+    // Valid waiter blacklist debt registration -> 201, customer placed strictly in blacklist_blocked!
+    const validBlRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/sub-accounts/${blSubId}/blacklist-debt`,
+      headers: authHeader(waiterToken),
+      payload: {
+        fullName: "Cliente Sin Dinero",
+        phone: "3109876543",
+        reason: "Dijo que se le quedó la billetera",
+      },
+    });
+    expect(validBlRes.statusCode).toBe(201);
+    const blBody = validBlRes.json();
+    expect(blBody.creditStatus).toBe("blacklist_blocked");
+    expect(blBody.phone).toBe("3109876543");
+    expect(blBody.amountCharged).toBe(55000);
+    expect(blBody.newDebt).toBe(55000);
+    expect(blBody.subAccountClosed).toBe(true);
+
+    // Verify customer in DB is blacklist_blocked with credit_limit=0 and sub_account closed
+    const blCustRow = await db.query<{
+      credit_status: string;
+      credit_limit: string;
+      current_debt: string;
+      phone: string;
+    }>(
+      `SELECT credit_status, credit_limit::text, current_debt::text, phone FROM customers WHERE id = $1`,
+      [blBody.customerId],
+    );
+    expect(blCustRow.rows[0]?.credit_status).toBe("blacklist_blocked");
+    expect(Number(blCustRow.rows[0]?.credit_limit)).toBe(0);
+    expect(Number(blCustRow.rows[0]?.current_debt)).toBe(55000);
+    expect(blCustRow.rows[0]?.phone).toBe("3109876543");
+
+    const blSubRow = await db.query<{ status: string; credit_amount: string }>(
+      `SELECT status, credit_amount::text FROM sub_accounts WHERE id = $1`,
+      [blSubId],
+    );
+    expect(blSubRow.rows[0]?.status).toBe("credit");
+    expect(Number(blSubRow.rows[0]?.credit_amount)).toBe(55000);
+
+    // 21c) Prevent creating duplicate customer names in Lista Blanca (case & whitespace insensitive)
+    const uniqueCust1 = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/customers`,
+      headers: authHeader(adminToken),
+      payload: {
+        fullName: "Juan Pérez Frecuente",
+        phone: "3001112233",
+        creditStatus: "whitelist_credit",
+        creditLimit: 200000,
+      },
+    });
+    expect(uniqueCust1.statusCode).toBe(201);
+
+    const dupCustAttempt = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/customers`,
+      headers: authHeader(adminToken),
+      payload: {
+        fullName: "  juan   pérez frecuente ",
+        creditStatus: "whitelist_credit",
+      },
+    });
+    expect(dupCustAttempt.statusCode).toBe(409);
+    expect(dupCustAttempt.json().error).toBe("CUSTOMER_NAME_ALREADY_EXISTS");
+
+    // Also block renaming another customer to an already existing name
+    const uniqueCust2 = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/customers`,
+      headers: authHeader(adminToken),
+      payload: {
+        fullName: "María Gómez",
+        creditStatus: "whitelist_credit",
+      },
+    });
+    expect(uniqueCust2.statusCode).toBe(201);
+
+    const dupRenameAttempt = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/branches/${branchId}/customers/${uniqueCust2.json().id}`,
+      headers: authHeader(adminToken),
+      payload: { fullName: "JUAN PÉREZ FRECUENTE" },
+    });
+    expect(dupRenameAttempt.statusCode).toBe(409);
+    expect(dupRenameAttempt.json().error).toBe("CUSTOMER_NAME_ALREADY_EXISTS");
+
+    // 22) Per-payment-method validation at shift CLOSE and OPEN + alerts + Ingresos/Egresos sync
+    const curBeforeClose = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/shifts/current`,
+      headers: authHeader(adminToken),
+    });
+    expect(curBeforeClose.statusCode).toBe(200);
+    const expectedBeforeClose = curBeforeClose.json().expectedAccountBalances as Array<{
+      id: string;
+      countsAsPhysicalCash: boolean;
+      currentBalance: number;
+    }>;
+    const expectedCashBeforeClose = curBeforeClose.json().activeShift.report.expectedPhysicalCash as number;
+    const expectedDigitalBeforeClose = expectedBeforeClose.find((a) => a.id === existingNonCashPm.id)!
+      .currentBalance;
+
+    // Close shift with a +12,000 surplus on digital method, synced to Ingresos y Egresos
+    const closeWithDigitalDiff = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/shifts/close`,
+      headers: authHeader(adminToken),
+      payload: {
+        declaredPhysicalCash: expectedCashBeforeClose,
+        declaredByMethod: {
+          [existingNonCashPm.id]: expectedDigitalBeforeClose + 12000,
+        },
+        syncDiscrepanciesToLedger: true,
+        notes: "Cuadre con sobrante en medio digital",
+      },
+    });
+    expect(closeWithDigitalDiff.statusCode).toBe(200);
+    const closeDiffBody = closeWithDigitalDiff.json();
+    expect(closeDiffBody.closingDiscrepancyAlert).toBe(true);
+    expect(closeDiffBody.closingByMethod[existingNonCashPm.id]?.discrepancy).toBe(12000);
+    expect(closeDiffBody.closingByMethod[existingNonCashPm.id]?.syncedToLedger).toBe(true);
+    expect(closeDiffBody.syncedAdjustments).toHaveLength(1);
+    expect(closeDiffBody.syncedAdjustments[0]?.direction).toBe("in");
+    expect(closeDiffBody.syncedAdjustments[0]?.amount).toBe(12000);
+
+    // Verify expected balance for next open already reflects +12,000 synced surplus!
+    const curBetweenShifts = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/shifts/current`,
+      headers: authHeader(adminToken),
+    });
+    expect(curBetweenShifts.statusCode).toBe(200);
+    expect(curBetweenShifts.json().activeShift).toBeNull();
+    const expectedDigitalAfterClose = (
+      curBetweenShifts.json().expectedAccountBalances as Array<{ id: string; currentBalance: number }>
+    ).find((a) => a.id === existingNonCashPm.id)!.currentBalance;
+    expect(expectedDigitalAfterClose).toBe(expectedDigitalBeforeClose + 12000);
+
+    // Open next shift with a -8,000 shortage on digital method, synced to Ingresos y Egresos
+    const openWithDigitalDiff = await app.inject({
+      method: "POST",
+      url: `/api/v1/branches/${branchId}/shifts/open`,
+      headers: authHeader(adminToken),
+      payload: {
+        openingFloat: closeDiffBody.closingCashLeft,
+        declaredByMethod: {
+          [existingNonCashPm.id]: expectedDigitalAfterClose - 8000,
+        },
+        syncDiscrepanciesToLedger: true,
+        notes: "Faltante detectado en medio digital al abrir",
+      },
+    });
+    expect(openWithDigitalDiff.statusCode).toBe(201);
+    const openDiffBody = openWithDigitalDiff.json();
+    expect(openDiffBody.openingDiscrepancyAlert).toBe(true);
+    expect(openDiffBody.openingByMethod[existingNonCashPm.id]?.discrepancy).toBe(-8000);
+    expect(openDiffBody.openingByMethod[existingNonCashPm.id]?.syncedToLedger).toBe(true);
+    expect(openDiffBody.syncedAdjustments).toHaveLength(1);
+    expect(openDiffBody.syncedAdjustments[0]?.direction).toBe("out");
+    expect(openDiffBody.syncedAdjustments[0]?.amount).toBe(8000);
+
+    // Verify BOTH Ingreso (+12,000 close surplus) & Egreso (-8,000 open shortage) appear in Libro Financiero
+    // and digital account balance is now exact (expectedDigitalAfterClose - 8000)!
+    const ledgerAfterShiftSync = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/finance/ledger?period=daily`,
+      headers: authHeader(adminToken),
+    });
+    expect(ledgerAfterShiftSync.statusCode).toBe(200);
+    const syncEntries = ledgerAfterShiftSync.json().entries as Array<{
+      entryType: string;
+      referenceType?: string | null;
+      paymentMethodId: string;
+      amount: number;
+    }>;
+    expect(
+      syncEntries.some(
+        (e) =>
+          e.entryType === "extra_income" &&
+          e.referenceType === "shift_close_discrepancy" &&
+          e.paymentMethodId === existingNonCashPm.id &&
+          e.amount === 12000,
+      ),
+    ).toBe(true);
+    expect(
+      syncEntries.some(
+        (e) =>
+          e.entryType === "expense" &&
+          e.referenceType === "shift_open_discrepancy" &&
+          e.paymentMethodId === existingNonCashPm.id &&
+          e.amount === 8000,
+      ),
+    ).toBe(true);
+
+    const syncedDigitalAcc = (
+      ledgerAfterShiftSync.json().accountBalances as Array<{ id: string; currentBalance: number }>
+    ).find((a) => a.id === existingNonCashPm.id)!;
+    expect(syncedDigitalAcc.currentBalance).toBe(expectedDigitalAfterClose - 8000);
+
+    // Verify shifts/history includes closingByMethod & closingDiscrepancyAlert
+    const historyCheck = await app.inject({
+      method: "GET",
+      url: `/api/v1/branches/${branchId}/shifts/history`,
+      headers: authHeader(adminToken),
+    });
+    expect(historyCheck.statusCode).toBe(200);
+    const latestClosed = historyCheck.json().shifts[0] as {
+      closingDiscrepancyAlert: boolean;
+      closingByMethod: Record<string, { discrepancy: number }>;
+    };
+    expect(latestClosed.closingDiscrepancyAlert).toBe(true);
+    expect(latestClosed.closingByMethod[existingNonCashPm.id]?.discrepancy).toBe(12000);
+  });
 });

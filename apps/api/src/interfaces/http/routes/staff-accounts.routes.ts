@@ -2,11 +2,13 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
   buildComboPresentationForExplosion,
+  comboTemplateMatchesPresentation,
   computeComboTemplatePrice,
   DEFAULT_BRANCH_FEATURE_FLAGS,
   explodePresentationSale,
   formatComboDisplayLabel,
   generateUuidV7,
+  isComboTemplateScheduledAt,
   type BranchFeatureFlags,
   type ComboFixedRecipeItem,
   type ComboTemplate,
@@ -22,6 +24,7 @@ import {
   requireBranchRole,
 } from "../../../infrastructure/auth/auth-guard.js";
 import { db, type DbClient, withTransaction } from "../../../infrastructure/db/pool.js";
+import { ensureOpenPoolStockViaAutoUncork } from "../../../infrastructure/db/uncork-inventory.js";
 import { getBranchOpenShiftStatus } from "../../../infrastructure/db/treasury.js";
 import { branchHub } from "../../../infrastructure/realtime/branch-hub.js";
 import {
@@ -31,6 +34,53 @@ import {
 } from "../validation.js";
 
 const SELF_VOID_WINDOW_SECONDS = 180; // 3 minutes for non-admin self-void
+
+const STAFF_WEEKDAY_TO_ISO: Record<string, number> = {
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+  Sun: 7,
+};
+
+function getCurrentBranchClock(timeZone = "America/Bogota"): {
+  isoDay: number;
+  hhmm: string;
+  yyyymmdd: string;
+} {
+  const date = new Date();
+  const tz = timeZone && timeZone.trim() ? timeZone.trim() : "America/Bogota";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      weekday: "short",
+      hour12: false,
+    }).formatToParts(date);
+    const get = (type: Intl.DateTimeFormatPartTypes) =>
+      parts.find((p) => p.type === type)?.value ?? "";
+    const rawHour = get("hour");
+    const hh = rawHour === "24" ? "00" : rawHour.padStart(2, "0");
+    return {
+      isoDay: STAFF_WEEKDAY_TO_ISO[get("weekday")] ?? 1,
+      hhmm: `${hh}:${get("minute").padStart(2, "0")}`,
+      yyyymmdd: `${get("year")}-${get("month").padStart(2, "0")}-${get("day").padStart(2, "0")}`,
+    };
+  } catch {
+    const jsDay = date.getDay();
+    return {
+      isoDay: jsDay === 0 ? 7 : jsDay,
+      hhmm: `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`,
+      yyyymmdd: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`,
+    };
+  }
+}
 
 const consumptionSchema = z.object({
   presentationId: z.string().uuid(),
@@ -570,6 +620,7 @@ export async function registerStaffAccountsRoutes(app: FastifyInstance) {
           product_name: string;
           product_kind: ProductKind;
           category_id: string;
+          timezone: string | null;
           feature_flags: BranchFeatureFlags | null;
           staff_pricing_mode: StaffPricingMode;
           staff_discount_pct: string;
@@ -577,7 +628,7 @@ export async function registerStaffAccountsRoutes(app: FastifyInstance) {
           `SELECT
              pp.id, pp.menu_product_id, pp.name, pp.presentation_group, pp.sale_price::text,
              COALESCE(pp.ally_id, mp.ally_id) AS ally_id, pp.ally_payout_amount::text,
-             mp.name AS product_name, mp.product_kind, mp.category_id,
+             mp.name AS product_name, mp.product_kind, mp.category_id, b.timezone,
              b.feature_flags, b.staff_pricing_mode, b.staff_discount_pct::text
            FROM product_presentations pp
            JOIN menu_products mp ON mp.id = pp.menu_product_id
@@ -608,6 +659,7 @@ export async function registerStaffAccountsRoutes(app: FastifyInstance) {
 
         let comboTemplate: ComboTemplate | null = null;
         if (d.comboTemplateId) {
+          const staffClock = getCurrentBranchClock(pres.timezone ?? "America/Bogota");
           const tplRes = await client.query<{
             id: string;
             branch_id: string;
@@ -616,6 +668,7 @@ export async function registerStaffAccountsRoutes(app: FastifyInstance) {
             scope_type: "category" | "product";
             target_id: string;
             presentation_group: PresentationGroup;
+            presentation_name: string | null;
             base_quantity: number;
             companion_type: "ally" | "house" | "both";
             pricing_mode: "fixed_price" | "add_on_price";
@@ -623,39 +676,67 @@ export async function registerStaffAccountsRoutes(app: FastifyInstance) {
             ally_id: string | null;
             ally_payout_amount: string;
             fixed_recipes: ComboFixedRecipeItem[] | null;
+            event_tag: string | null;
+            valid_from: string | null;
+            valid_until: string | null;
+            days_of_week: number[] | null;
+            start_time: string | null;
+            end_time: string | null;
             is_active: boolean;
           }>(
             `SELECT id, branch_id, name, short_label, scope_type, target_id, presentation_group,
-                    base_quantity, companion_type, pricing_mode, price_value::text,
+                    presentation_name, base_quantity, companion_type, pricing_mode, price_value::text,
                     ally_id, ally_payout_amount::text,
-                    COALESCE(fixed_recipes, '[]'::jsonb) AS fixed_recipes, is_active
+                    COALESCE(fixed_recipes, '[]'::jsonb) AS fixed_recipes,
+                    event_tag,
+                    to_char(valid_from, 'YYYY-MM-DD') AS valid_from,
+                    to_char(valid_until, 'YYYY-MM-DD') AS valid_until,
+                    days_of_week,
+                    to_char(start_time, 'HH24:MI') AS start_time,
+                    to_char(end_time, 'HH24:MI') AS end_time,
+                    is_active
              FROM combo_templates
              WHERE id = $1 AND branch_id = $2 AND is_active = true`,
             [d.comboTemplateId, branchId],
           );
           const row = tplRes.rows[0];
           if (row) {
-            const scopeMatches =
-              (row.scope_type === "category" && row.target_id === pres.category_id) ||
-              (row.scope_type === "product" && row.target_id === pres.menu_product_id);
-            if (scopeMatches && row.presentation_group === pres.presentation_group) {
-              comboTemplate = {
-                id: row.id,
-                branchId: row.branch_id,
-                name: row.name,
-                shortLabel: row.short_label,
-                scopeType: row.scope_type,
-                targetId: row.target_id,
-                presentationGroup: row.presentation_group,
-                baseQuantity: Math.max(1, Number(row.base_quantity ?? 1)),
-                companionType: row.companion_type ?? "ally",
-                pricingMode: row.pricing_mode,
-                priceValue: Number(row.price_value),
-                allyId: row.ally_id,
-                allyPayoutAmount: Number(row.ally_payout_amount),
-                fixedRecipes: Array.isArray(row.fixed_recipes) ? row.fixed_recipes : [],
-                isActive: row.is_active,
-              };
+            const candidate: ComboTemplate = {
+              id: row.id,
+              branchId: row.branch_id,
+              name: row.name,
+              shortLabel: row.short_label,
+              scopeType: row.scope_type,
+              targetId: row.target_id,
+              presentationGroup: row.presentation_group,
+              presentationName: row.presentation_name,
+              baseQuantity: Math.max(1, Number(row.base_quantity ?? 1)),
+              companionType: row.companion_type ?? "ally",
+              pricingMode: row.pricing_mode,
+              priceValue: Number(row.price_value),
+              allyId: row.ally_id,
+              allyPayoutAmount: Number(row.ally_payout_amount),
+              fixedRecipes: Array.isArray(row.fixed_recipes) ? row.fixed_recipes : [],
+              eventTag: row.event_tag,
+              validFrom: row.valid_from,
+              validUntil: row.valid_until,
+              daysOfWeek: Array.isArray(row.days_of_week) ? row.days_of_week.map(Number) : null,
+              startTime: row.start_time,
+              endTime: row.end_time,
+              isActive: row.is_active,
+            };
+            const matchesPres = comboTemplateMatchesPresentation(
+              candidate,
+              { id: pres.menu_product_id, categoryId: pres.category_id },
+              { name: pres.name, presentationGroup: pres.presentation_group },
+            );
+            const matchesSchedule = isComboTemplateScheduledAt(candidate, {
+              isoDayOfWeek: staffClock.isoDay,
+              currentTimeHHMM: staffClock.hhmm,
+              currentDateYYYYMMDD: staffClock.yyyymmdd,
+            });
+            if (matchesPres && matchesSchedule) {
+              comboTemplate = candidate;
             }
           }
         }
@@ -714,18 +795,18 @@ export async function registerStaffAccountsRoutes(app: FastifyInstance) {
         const entryId = generateUuidV7();
         const openShiftId = shiftStatus.shift?.id ?? null;
 
-        // Deduct inventory & sum exact real inventory cost
+        // Deduct inventory (with auto-uncork if enabled on open bar pools) & sum exact real inventory cost
         let totalInventoryCost = 0;
         for (const deduction of explosion.deductions) {
-          const invRow = await client.query<{ current_stock_base: string; avg_unit_cost_base: string }>(
-            `SELECT current_stock_base::text, avg_unit_cost_base::text
-             FROM inventory_items
-             WHERE id = $1 AND branch_id = $2
-             FOR UPDATE`,
-            [deduction.inventoryItemId, branchId],
-          );
-          const prevStock = Number(invRow.rows[0]?.current_stock_base ?? "0");
-          const avgCost = Number(invRow.rows[0]?.avg_unit_cost_base ?? "0");
+          const { currentStockBase: prevStock, avgUnitCostBase: avgCost } =
+            await ensureOpenPoolStockViaAutoUncork(client, {
+              branchId,
+              inventoryItemId: deduction.inventoryItemId,
+              requiredBase: deduction.totalDeductionBase,
+              createdBy: auth.userId,
+              referenceType: "staff_consumption",
+              referenceId: entryId,
+            });
           const nextStock = Math.round((prevStock - deduction.totalDeductionBase) * 1000) / 1000;
           totalInventoryCost += avgCost * deduction.totalDeductionBase;
 

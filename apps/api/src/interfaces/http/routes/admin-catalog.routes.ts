@@ -26,6 +26,7 @@ import {
 import { branchHub } from "../../../infrastructure/realtime/branch-hub.js";
 import {
   boundedMoneyNonNegSchema,
+  boundedQtyNonNegSchema,
   boundedQtyPositiveSchema,
   hhmmTimeSchema,
   isoDateOnlySchema,
@@ -126,6 +127,16 @@ const presentationCreateSchema = z.object({
   allyPayoutAmount: boundedMoneyNonNegSchema.default(0),
   isAvailable: z.boolean().default(true),
   recipes: z.array(recipeInputSchema).default([]),
+  /** Optional: automatically create an independent unit-based sub-stock for this container presentation */
+  createIndependentStock: z
+    .object({
+      containerLabel: z.string().trim().min(1).max(80).optional(),
+      containerVolumeMl: boundedQtyPositiveSchema.optional().nullable(),
+      initialStockUnits: boundedQtyNonNegSchema.default(0),
+      initialTotalCost: boundedMoneyNonNegSchema.default(0),
+      minStockUnits: boundedQtyNonNegSchema.default(0),
+    })
+    .optional(),
 });
 
 const operatingScheduleSlotSchema = z.object({
@@ -156,6 +167,7 @@ const promoConfigSchema = z
     fixedUnitPrice: boundedMoneyNonNegSchema.optional(),
     minQuantity: z.number().int().min(1).max(1000).optional(),
     presentationGroups: z.array(presentationGroupEnum).optional(),
+    presentationNames: z.array(z.string().trim().min(1).max(100)).optional(),
   })
   .refine(
     (cfg) => cfg.buyQty === undefined || cfg.payQty === undefined || cfg.payQty < cfg.buyQty,
@@ -213,6 +225,7 @@ const comboTemplateSchema = z.object({
   scopeType: z.enum(["category", "product"]),
   targetId: z.string().uuid(),
   presentationGroup: presentationGroupEnum,
+  presentationName: z.string().trim().max(100).optional().nullable(),
   baseQuantity: z.number().int().min(1).max(20).default(1),
   companionType: z.enum(["ally", "house", "both"]).default("ally"),
   pricingMode: z.enum(["fixed_price", "add_on_price"]).default("fixed_price"),
@@ -220,6 +233,12 @@ const comboTemplateSchema = z.object({
   allyId: z.string().uuid().optional().nullable(),
   allyPayoutAmount: boundedMoneyNonNegSchema.default(0),
   fixedRecipes: z.array(comboFixedRecipeInputSchema).default([]),
+  eventTag: z.string().trim().max(40).optional().nullable(),
+  validFrom: isoDateOnlySchema.optional().nullable().or(z.literal("")),
+  validUntil: isoDateOnlySchema.optional().nullable().or(z.literal("")),
+  daysOfWeek: z.array(z.number().int().min(1).max(7)).optional().nullable(),
+  startTime: hhmmTimeSchema.optional().nullable().or(z.literal("")),
+  endTime: hhmmTimeSchema.optional().nullable().or(z.literal("")),
   isActive: z.boolean().default(true),
 });
 
@@ -440,6 +459,23 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
   });
 
   // Add payment method label to branch (Admin only)
+  const paymentFeeTypeSchema = z.enum(["none", "percentage", "fixed", "percentage_plus_fixed"]);
+  const normalizePaymentMethodFees = (
+    feeType: z.infer<typeof paymentFeeTypeSchema>,
+    feePercent: number,
+    feeFixedAmount: number,
+  ) => ({
+    feeType,
+    feePercent:
+      feeType === "percentage" || feeType === "percentage_plus_fixed"
+        ? Math.round(Math.max(0, Math.min(100, feePercent)) * 1000) / 1000
+        : 0,
+    feeFixedAmount:
+      feeType === "fixed" || feeType === "percentage_plus_fixed"
+        ? Math.round(Math.max(0, feeFixedAmount) * 100) / 100
+        : 0,
+  });
+
   app.post("/api/v1/branches/:branchId/payment-methods", async (request, reply) => {
     const { branchId } = request.params as { branchId: string };
     const auth = await requireBranchModulePermission(request, reply, branchId, "users", "edit");
@@ -449,9 +485,18 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       .object({
         name: z.string().min(1).max(40),
         countsAsPhysicalCash: z.boolean().default(false),
+        feeType: paymentFeeTypeSchema.default("none"),
+        feePercent: z.number().finite().min(0).max(100).default(0),
+        feeFixedAmount: boundedMoneyNonNegSchema.default(0),
       })
       .safeParse(request.body);
-    if (!parsed.success) return reply.status(400).send({ error: "INVALID_PAYMENT_METHOD" });
+    if (!parsed.success) return reply.status(400).send({ error: "INVALID_PAYMENT_METHOD", issues: parsed.error.issues });
+
+    const normalizedFees = normalizePaymentMethodFees(
+      parsed.data.feeType,
+      parsed.data.feePercent,
+      parsed.data.feeFixedAmount,
+    );
 
     const id = generateUuidV7();
     const code = parsed.data.name
@@ -464,19 +509,24 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       [branchId],
     );
     await db.query(
-      `INSERT INTO payment_methods (id, branch_id, name, code, counts_as_physical_cash, sort_order)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
+      `INSERT INTO payment_methods (
+         id, branch_id, name, code, counts_as_physical_cash,
+         fee_type, fee_percent, fee_fixed_amount, sort_order
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [
         id,
         branchId,
         parsed.data.name.trim(),
         `${code}_${id.slice(-4).toUpperCase()}`,
         parsed.data.countsAsPhysicalCash,
+        normalizedFees.feeType,
+        normalizedFees.feePercent,
+        normalizedFees.feeFixedAmount,
         maxSort.rows[0]?.next_sort ?? 10,
       ],
     );
     broadcastCatalogChange(branchId, "PAYMENT_METHOD_CREATED");
-    return reply.status(201).send({ id });
+    return reply.status(201).send({ id, ...normalizedFees });
   });
 
   app.patch("/api/v1/branches/:branchId/payment-methods/:paymentMethodId", async (request, reply) => {
@@ -494,26 +544,49 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       .object({
         name: z.string().trim().min(1).max(40).optional(),
         countsAsPhysicalCash: z.boolean().optional(),
+        feeType: paymentFeeTypeSchema.optional(),
+        feePercent: z.number().finite().min(0).max(100).optional(),
+        feeFixedAmount: boundedMoneyNonNegSchema.optional(),
       })
       .safeParse(request.body);
-    if (!parsed.success) return reply.status(400).send({ error: "INVALID_PAYMENT_METHOD_PATCH" });
+    if (!parsed.success) return reply.status(400).send({ error: "INVALID_PAYMENT_METHOD_PATCH", issues: parsed.error.issues });
 
-    const existing = await db.query<{ is_internal_vault: boolean }>(
-      `SELECT is_internal_vault FROM payment_methods WHERE id = $1 AND branch_id = $2 AND is_active = true`,
+    const existing = await db.query<{
+      is_internal_vault: boolean;
+      fee_type: z.infer<typeof paymentFeeTypeSchema>;
+      fee_percent: string;
+      fee_fixed_amount: string;
+    }>(
+      `SELECT is_internal_vault,
+              COALESCE(fee_type, 'none') AS fee_type,
+              COALESCE(fee_percent, 0)::text AS fee_percent,
+              COALESCE(fee_fixed_amount, 0)::text AS fee_fixed_amount
+       FROM payment_methods WHERE id = $1 AND branch_id = $2 AND is_active = true`,
       [paymentMethodId, branchId],
     );
-    if (!existing.rows[0]) return reply.status(404).send({ error: "PAYMENT_METHOD_NOT_FOUND" });
-    if (existing.rows[0].is_internal_vault && parsed.data.countsAsPhysicalCash === true) {
+    const current = existing.rows[0];
+    if (!current) return reply.status(404).send({ error: "PAYMENT_METHOD_NOT_FOUND" });
+    if (current.is_internal_vault && parsed.data.countsAsPhysicalCash === true) {
       return reply.status(400).send({
         error: "VAULT_CANNOT_BE_CASH_DRAWER",
         message: "La cuenta interna de Bodega no puede marcarse como caja física de ventas.",
       });
     }
 
+    const nextFeeType = parsed.data.feeType ?? current.fee_type;
+    const nextFeePercent = parsed.data.feePercent ?? Number(current.fee_percent ?? "0");
+    const nextFeeFixed = parsed.data.feeFixedAmount ?? Number(current.fee_fixed_amount ?? "0");
+    const normalizedFees = current.is_internal_vault
+      ? { feeType: "none" as const, feePercent: 0, feeFixedAmount: 0 }
+      : normalizePaymentMethodFees(nextFeeType, nextFeePercent, nextFeeFixed);
+
     const res = await db.query(
       `UPDATE payment_methods
        SET name = COALESCE($3, name),
-           counts_as_physical_cash = COALESCE($4, counts_as_physical_cash)
+           counts_as_physical_cash = COALESCE($4, counts_as_physical_cash),
+           fee_type = $5,
+           fee_percent = $6,
+           fee_fixed_amount = $7
        WHERE id = $1 AND branch_id = $2 AND is_active = true
        RETURNING id`,
       [
@@ -521,12 +594,15 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
         branchId,
         parsed.data.name?.trim() ?? null,
         parsed.data.countsAsPhysicalCash ?? null,
+        normalizedFees.feeType,
+        normalizedFees.feePercent,
+        normalizedFees.feeFixedAmount,
       ],
     );
     if (res.rows.length === 0) return reply.status(404).send({ error: "PAYMENT_METHOD_NOT_FOUND" });
 
     broadcastCatalogChange(branchId, "PAYMENT_METHOD_UPDATED");
-    return { id: paymentMethodId };
+    return { id: paymentMethodId, ...normalizedFees };
   });
 
   app.delete("/api/v1/branches/:branchId/payment-methods/:paymentMethodId", async (request, reply) => {
@@ -1160,9 +1236,16 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       return reply.status(400).send({ error: "INVALID_ALLY", message: "El aliado no pertenece a esta sucursal." });
     }
     const id = generateUuidV7();
+    let createdInventoryItemId: string | null = null;
 
     try {
       await withTransaction(async (client) => {
+        const prodRow = await client.query<{ name: string }>(
+          `SELECT name FROM menu_products WHERE id = $1 AND branch_id = $2`,
+          [d.menuProductId, branchId],
+        );
+        const prodName = prodRow.rows[0]?.name ?? "Producto";
+
         await client.query(
           `INSERT INTO product_presentations
              (id, branch_id, menu_product_id, name, short_label, presentation_group, image_url, sale_price, ally_id, ally_payout_amount, is_available)
@@ -1181,6 +1264,65 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
             d.isAvailable,
           ],
         );
+
+        if (d.createIndependentStock) {
+          const ind = d.createIndependentStock;
+          const label = ind.containerLabel?.trim() || d.name.trim();
+          const invId = generateUuidV7();
+          createdInventoryItemId = invId;
+          const avgCost =
+            ind.initialStockUnits > 0 && ind.initialTotalCost > 0
+              ? ind.initialTotalCost / ind.initialStockUnits
+              : 0;
+          await client.query(
+            `INSERT INTO inventory_items
+               (id, branch_id, name, base_unit, current_stock_base, min_stock_base,
+                avg_unit_cost_base, default_pour_loss_pct, is_keg,
+                parent_product_id, container_label, container_volume_base, auto_uncork)
+             VALUES ($1, $2, $3, 'unit', $4, $5, $6, 0, false, $7, $8, $9, false)`,
+            [
+              invId,
+              branchId,
+              `${prodName} · ${label}`,
+              ind.initialStockUnits,
+              ind.minStockUnits,
+              avgCost,
+              d.menuProductId,
+              label,
+              ind.containerVolumeMl ?? null,
+            ],
+          );
+          await client.query(
+            `INSERT INTO purchase_presentations
+               (id, inventory_item_id, name, factor_to_base, last_purchase_cost, is_default)
+             VALUES ($1, $2, $3, 1, $4, true)`,
+            [generateUuidV7(), invId, `Unidad (${label})`, avgCost > 0 ? avgCost : null],
+          );
+          if (ind.initialStockUnits > 0) {
+            await client.query(
+              `INSERT INTO inventory_ledger (
+                 id, branch_id, inventory_item_id, movement_type,
+                 quantity_delta_base, nominal_qty_base, pour_loss_qty_base,
+                 stock_after_base, unit_cost_base, reference_type, reason, created_by, idempotency_key
+               ) VALUES ($1, $2, $3, 'purchase', $4, $4, 0, $4, $5, 'purchase', 'Stock inicial envase nuevo', $6, $7)`,
+              [
+                generateUuidV7(),
+                branchId,
+                invId,
+                ind.initialStockUnits,
+                avgCost,
+                auth.userId,
+                generateUuidV7(),
+              ],
+            );
+          }
+          await client.query(
+            `INSERT INTO presentation_recipes
+               (id, presentation_id, inventory_item_id, display_unit, display_quantity, quantity_base, pour_loss_percent, fixed_loss_base)
+             VALUES ($1, $2, $3, 'unit', 1, 1, 0, 0)`,
+            [generateUuidV7(), id, invId],
+          );
+        }
 
         for (const rec of d.recipes) {
           const invRes = await client.query<{ base_unit: BaseUnit }>(
@@ -1216,7 +1358,16 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
     }
 
     broadcastCatalogChange(branchId, "PRESENTATION_CREATED");
-    return reply.status(201).send({ id });
+    if (createdInventoryItemId) {
+      branchHub.broadcast({
+        type: "INVENTORY_UPDATED",
+        branchId,
+        originDeviceId: "admin",
+        timestamp: new Date().toISOString(),
+        payload: { createdInventoryItemId },
+      });
+    }
+    return reply.status(201).send({ id, createdInventoryItemId });
   });
 
   app.patch("/api/v1/branches/:branchId/presentations/:presentationId", async (request, reply) => {
@@ -1414,6 +1565,7 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       `SELECT id, branch_id AS "branchId", name, short_label AS "shortLabel",
               scope_type AS "scopeType", target_id AS "targetId",
               presentation_group AS "presentationGroup",
+              presentation_name AS "presentationName",
               base_quantity AS "baseQuantity",
               companion_type AS "companionType",
               pricing_mode AS "pricingMode",
@@ -1421,13 +1573,24 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
               ally_id AS "allyId",
               ally_payout_amount::float8 AS "allyPayoutAmount",
               COALESCE(fixed_recipes, '[]'::jsonb) AS "fixedRecipes",
+              event_tag AS "eventTag",
+              to_char(valid_from, 'YYYY-MM-DD') AS "validFrom",
+              to_char(valid_until, 'YYYY-MM-DD') AS "validUntil",
+              days_of_week AS "daysOfWeek",
+              to_char(start_time, 'HH24:MI') AS "startTime",
+              to_char(end_time, 'HH24:MI') AS "endTime",
               is_active AS "isActive"
        FROM combo_templates
        WHERE branch_id = $1
        ORDER BY created_at DESC`,
       [branchId],
     );
-    return { comboTemplates: res.rows };
+    return {
+      comboTemplates: res.rows.map((r) => ({
+        ...r,
+        daysOfWeek: Array.isArray(r.daysOfWeek) ? r.daysOfWeek.map(Number) : null,
+      })),
+    };
   });
 
   async function resolveComboFixedRecipes(
@@ -1504,21 +1667,34 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       }
     }
 
+    const cleanValidFrom = d.validFrom && d.validFrom.trim() ? d.validFrom.trim() : null;
+    const cleanValidUntil = d.validUntil && d.validUntil.trim() ? d.validUntil.trim() : null;
+    if (cleanValidFrom && cleanValidUntil && cleanValidFrom > cleanValidUntil) {
+      return reply.status(400).send({
+        error: "INVALID_COMBO_DATE_RANGE",
+        message: "La fecha de inicio del combo temporal no puede ser posterior a la fecha fin.",
+      });
+    }
+    const cleanDaysOfWeek =
+      d.daysOfWeek && d.daysOfWeek.length > 0 ? Array.from(new Set(d.daysOfWeek)) : null;
+
     const id = generateUuidV7();
     await db.query(
       `INSERT INTO combo_templates
          (id, branch_id, name, short_label, scope_type, target_id, presentation_group,
-          base_quantity, companion_type, pricing_mode, price_value, ally_id, ally_payout_amount,
-          fixed_recipes, is_active)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15)`,
+          presentation_name, base_quantity, companion_type, pricing_mode, price_value,
+          ally_id, ally_payout_amount, fixed_recipes,
+          event_tag, valid_from, valid_until, days_of_week, start_time, end_time, is_active)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17::date, $18::date, $19::smallint[], $20::time, $21::time, $22)`,
       [
         id,
         branchId,
         d.name,
-        d.shortLabel ?? null,
+        d.shortLabel && d.shortLabel.trim() ? d.shortLabel.trim() : null,
         d.scopeType,
         d.targetId,
         d.presentationGroup,
+        d.presentationName && d.presentationName.trim() ? d.presentationName.trim() : null,
         d.baseQuantity,
         d.companionType,
         d.pricingMode,
@@ -1526,6 +1702,12 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
         effectiveAllyId,
         effectiveAllyPayout,
         JSON.stringify(resolvedFixedRecipes),
+        d.eventTag && d.eventTag.trim() ? d.eventTag.trim() : null,
+        cleanValidFrom,
+        cleanValidUntil,
+        cleanDaysOfWeek,
+        d.startTime && d.startTime.trim() ? d.startTime.trim() : null,
+        d.endTime && d.endTime.trim() ? d.endTime.trim() : null,
         d.isActive,
       ],
     );
@@ -1575,6 +1757,21 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       }
     }
 
+    const patchValidFrom = d.validFrom !== undefined ? (d.validFrom && d.validFrom.trim() ? d.validFrom.trim() : null) : undefined;
+    const patchValidUntil = d.validUntil !== undefined ? (d.validUntil && d.validUntil.trim() ? d.validUntil.trim() : null) : undefined;
+    if (patchValidFrom && patchValidUntil && patchValidFrom > patchValidUntil) {
+      return reply.status(400).send({
+        error: "INVALID_COMBO_DATE_RANGE",
+        message: "La fecha de inicio del combo temporal no puede ser posterior a la fecha fin.",
+      });
+    }
+    const patchDaysOfWeek =
+      d.daysOfWeek !== undefined
+        ? d.daysOfWeek && d.daysOfWeek.length > 0
+          ? Array.from(new Set(d.daysOfWeek))
+          : null
+        : undefined;
+
     const clearAlly = d.companionType === "house";
     const res = await db.query(
       `UPDATE combo_templates
@@ -1583,14 +1780,21 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
            scope_type = COALESCE($6, scope_type),
            target_id = COALESCE($7::uuid, target_id),
            presentation_group = COALESCE($8, presentation_group),
-           base_quantity = COALESCE($9, base_quantity),
-           companion_type = COALESCE($10, companion_type),
-           pricing_mode = COALESCE($11, pricing_mode),
-           price_value = COALESCE($12, price_value),
-           ally_id = CASE WHEN $13::boolean THEN $14::uuid ELSE ally_id END,
-           ally_payout_amount = COALESCE($15, ally_payout_amount),
-           fixed_recipes = CASE WHEN $16::boolean THEN $17::jsonb ELSE fixed_recipes END,
-           is_active = COALESCE($18, is_active)
+           presentation_name = CASE WHEN $9::boolean THEN $10 ELSE presentation_name END,
+           base_quantity = COALESCE($11, base_quantity),
+           companion_type = COALESCE($12, companion_type),
+           pricing_mode = COALESCE($13, pricing_mode),
+           price_value = COALESCE($14, price_value),
+           ally_id = CASE WHEN $15::boolean THEN $16::uuid ELSE ally_id END,
+           ally_payout_amount = COALESCE($17, ally_payout_amount),
+           fixed_recipes = CASE WHEN $18::boolean THEN $19::jsonb ELSE fixed_recipes END,
+           event_tag = CASE WHEN $20::boolean THEN $21 ELSE event_tag END,
+           valid_from = CASE WHEN $22::boolean THEN $23::date ELSE valid_from END,
+           valid_until = CASE WHEN $24::boolean THEN $25::date ELSE valid_until END,
+           days_of_week = CASE WHEN $26::boolean THEN $27::smallint[] ELSE days_of_week END,
+           start_time = CASE WHEN $28::boolean THEN $29::time ELSE start_time END,
+           end_time = CASE WHEN $30::boolean THEN $31::time ELSE end_time END,
+           is_active = COALESCE($32, is_active)
        WHERE id = $1 AND branch_id = $2
        RETURNING id`,
       [
@@ -1598,10 +1802,12 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
         branchId,
         d.name ?? null,
         d.shortLabel !== undefined,
-        d.shortLabel ?? null,
+        d.shortLabel && d.shortLabel.trim() ? d.shortLabel.trim() : null,
         d.scopeType ?? null,
         d.targetId ?? null,
         d.presentationGroup ?? null,
+        d.presentationName !== undefined,
+        d.presentationName && d.presentationName.trim() ? d.presentationName.trim() : null,
         d.baseQuantity ?? null,
         d.companionType ?? null,
         d.pricingMode ?? null,
@@ -1611,6 +1817,18 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
         clearAlly ? 0 : (d.allyPayoutAmount ?? null),
         resolvedFixedRecipesJson !== null,
         resolvedFixedRecipesJson ?? "[]",
+        d.eventTag !== undefined,
+        d.eventTag && d.eventTag.trim() ? d.eventTag.trim() : null,
+        patchValidFrom !== undefined,
+        patchValidFrom ?? null,
+        patchValidUntil !== undefined,
+        patchValidUntil ?? null,
+        patchDaysOfWeek !== undefined,
+        patchDaysOfWeek ?? null,
+        d.startTime !== undefined,
+        d.startTime && d.startTime.trim() ? d.startTime.trim() : null,
+        d.endTime !== undefined,
+        d.endTime && d.endTime.trim() ? d.endTime.trim() : null,
         d.isActive ?? null,
       ],
     );
@@ -1932,6 +2150,13 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
   });
 
   // Manage Customers (Lista Blanca / Lista Negra — Admin only)
+  const formatCreditStatusLabel = (status: string) =>
+    status === "whitelist_credit"
+      ? "Lista Blanca"
+      : status === "blacklist_blocked"
+        ? "Lista Negra"
+        : "Cliente Frecuente";
+
   app.post("/api/v1/branches/:branchId/customers", async (request, reply) => {
     const { branchId } = request.params as { branchId: string };
     const auth = await requireBranchModulePermission(request, reply, branchId, "settings", "edit");
@@ -1941,12 +2166,38 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       return reply.status(400).send({ error: "INVALID_CUSTOMER", issues: parsed.error.issues });
     }
 
-    const id = generateUuidV7();
     const d = parsed.data;
+    const cleanedName = d.fullName.trim().replace(/\s+/g, " ");
+
+    const dup = await db.query<{ id: string; full_name: string; credit_status: string }>(
+      `SELECT id, full_name, credit_status
+       FROM customers
+       WHERE branch_id = $1
+         AND lower(regexp_replace(btrim(full_name), '\s+', ' ', 'g')) = lower($2)
+       LIMIT 1`,
+      [branchId, cleanedName],
+    );
+    if (dup.rows[0]) {
+      return reply.status(409).send({
+        error: "CUSTOMER_NAME_ALREADY_EXISTS",
+        message: `Ya existe un cliente registrado con el nombre "${dup.rows[0].full_name}" (${formatCreditStatusLabel(dup.rows[0].credit_status)}). Edita el existente o agrega apellido/apodo para diferenciarlo.`,
+      });
+    }
+
+    const id = generateUuidV7();
     await db.query(
       `INSERT INTO customers (id, branch_id, full_name, nickname, phone, credit_status, credit_limit, status_reason)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [id, branchId, d.fullName, d.nickname ?? null, d.phone ?? null, d.creditStatus, d.creditLimit ?? null, d.statusReason ?? null],
+      [
+        id,
+        branchId,
+        cleanedName,
+        d.nickname?.trim() || null,
+        d.phone?.trim() || null,
+        d.creditStatus,
+        d.creditLimit ?? null,
+        d.statusReason?.trim() || null,
+      ],
     );
     broadcastCatalogChange(branchId, "CUSTOMER_CREATED");
     return reply.status(201).send({ id });
@@ -1961,6 +2212,26 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
     if (!parsed.success) return reply.status(400).send({ error: "INVALID_CUSTOMER_PATCH", issues: parsed.error.issues });
 
     const d = parsed.data;
+    const cleanedName = d.fullName ? d.fullName.trim().replace(/\s+/g, " ") : null;
+
+    if (cleanedName) {
+      const dup = await db.query<{ id: string; full_name: string; credit_status: string }>(
+        `SELECT id, full_name, credit_status
+         FROM customers
+         WHERE branch_id = $1
+           AND id <> $2
+           AND lower(regexp_replace(btrim(full_name), '\s+', ' ', 'g')) = lower($3)
+         LIMIT 1`,
+        [branchId, customerId, cleanedName],
+      );
+      if (dup.rows[0]) {
+        return reply.status(409).send({
+          error: "CUSTOMER_NAME_ALREADY_EXISTS",
+          message: `Ya existe otro cliente con el nombre "${dup.rows[0].full_name}" (${formatCreditStatusLabel(dup.rows[0].credit_status)}).`,
+        });
+      }
+    }
+
     const hasCreditLimit = Object.prototype.hasOwnProperty.call(d, "creditLimit");
     const hasNickname = Object.prototype.hasOwnProperty.call(d, "nickname");
     const hasPhone = Object.prototype.hasOwnProperty.call(d, "phone");
@@ -1980,7 +2251,7 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
       [
         customerId,
         branchId,
-        d.fullName?.trim() ?? null,
+        cleanedName,
         hasNickname,
         hasNickname ? (d.nickname?.trim() || null) : null,
         hasPhone,
@@ -1995,6 +2266,263 @@ export async function registerAdminCatalogRoutes(app: FastifyInstance, uploadDir
     if (res.rows.length === 0) return reply.status(404).send({ error: "CUSTOMER_NOT_FOUND" });
     broadcastCatalogChange(branchId, "CUSTOMER_UPDATED");
     return { id: customerId };
+  });
+
+  // Fortuitous unpaid tab incident: Waiters/Cashiers/Admins can register the non-paying customer
+  // directly into Lista Negra (blacklist_blocked) with MANDATORY phone number & record the debt.
+  // Strict rule preserved: waiters NEVER add/promote customers to Lista Blanca.
+  const blacklistDebtSchema = z.object({
+    fullName: z.string().trim().min(2, "Ingresa el nombre completo de la persona.").max(120),
+    phone: z
+      .string()
+      .trim()
+      .min(7, "El teléfono es obligatorio (mínimo 7 dígitos).")
+      .max(40)
+      .refine((val) => val.replace(/\D/g, "").length >= 7, "Ingresa un número de teléfono válido (mínimo 7 dígitos)."),
+    nickname: z.string().trim().max(80).optional().nullable(),
+    reason: z
+      .string()
+      .trim()
+      .min(3, "Describe brevemente el motivo de la deuda.")
+      .max(240)
+      .default("No pudo pagar la cuenta (registrado en Lista Negra)"),
+    amount: boundedMoneyNonNegSchema.optional(),
+  });
+
+  app.post("/api/v1/branches/:branchId/sub-accounts/:subAccountId/blacklist-debt", async (request, reply) => {
+    const { branchId, subAccountId } = request.params as { branchId: string; subAccountId: string };
+    if (!requireValidUuid(reply, branchId, "Sucursal") || !requireValidUuid(reply, subAccountId, "Sub-cuenta")) {
+      return;
+    }
+    const auth = await requireBranchModulePermission(request, reply, branchId, "pos", "edit");
+    if (!auth) return;
+
+    const parsed = blacklistDebtSchema.safeParse(request.body);
+    if (!parsed.success) {
+      const firstMsg = parsed.error.issues[0]?.message ?? "Datos inválidos para registrar la deuda en Lista Negra.";
+      return reply.status(400).send({
+        error: "INVALID_BLACKLIST_DEBT",
+        message: firstMsg,
+        issues: parsed.error.issues,
+      });
+    }
+
+    const d = parsed.data;
+    const cleanedPhone = d.phone.trim();
+    const phoneDigits = cleanedPhone.replace(/\D/g, "");
+
+    try {
+      const result = await withTransaction(async (client) => {
+        const subRes = await client.query<{
+          id: string;
+          table_session_id: string;
+          status: string;
+          total_amount: string;
+          paid_amount: string;
+          credit_amount: string;
+        }>(
+          `SELECT id, table_session_id, status, total_amount::text, paid_amount::text, credit_amount::text
+           FROM sub_accounts
+           WHERE id = $1 AND branch_id = $2
+           FOR UPDATE`,
+          [subAccountId, branchId],
+        );
+        const subRow = subRes.rows[0];
+        if (!subRow) {
+          throw Object.assign(new Error("Sub-cuenta no encontrada en esta sucursal."), {
+            statusCode: 404,
+            code: "SUB_ACCOUNT_NOT_FOUND",
+          });
+        }
+        if (subRow.status !== "open") {
+          throw Object.assign(new Error("Esta sub-cuenta ya está cerrada y no admite nuevos cargos."), {
+            statusCode: 409,
+            code: "SUB_ACCOUNT_ALREADY_CLOSED",
+          });
+        }
+
+        const total = Number(subRow.total_amount ?? "0");
+        const paid = Number(subRow.paid_amount ?? "0");
+        const credit = Number(subRow.credit_amount ?? "0");
+        const remaining = Math.max(0, Math.round((total - paid - credit) * 100) / 100);
+        if (remaining <= 0.01) {
+          throw Object.assign(new Error("Esta cuenta no tiene saldo pendiente por registrar."), {
+            statusCode: 400,
+            code: "NO_REMAINING_BALANCE",
+          });
+        }
+
+        const requestedAmount = d.amount !== undefined && d.amount > 0 ? d.amount : remaining;
+        if (requestedAmount > remaining + 0.01) {
+          throw Object.assign(
+            new Error(`El monto adeudado ($${requestedAmount}) supera el saldo pendiente ($${remaining}).`),
+            { statusCode: 400, code: "DEBT_EXCEEDS_BALANCE" },
+          );
+        }
+        const appliedAmount = Math.round(Math.min(requestedAmount, remaining) * 100) / 100;
+
+        // Active shift (or create fallback open shift if needed)
+        const shiftRes = await client.query<{ id: string }>(
+          `SELECT id FROM cash_shifts WHERE branch_id = $1 AND status = 'open' LIMIT 1`,
+          [branchId],
+        );
+        let shiftId = shiftRes.rows[0]?.id;
+        if (!shiftId) {
+          shiftId = generateUuidV7();
+          await client.query(
+            `INSERT INTO cash_shifts (id, branch_id, opened_by, status, opening_float)
+             VALUES ($1, $2, $3, 'open', 0)`,
+            [shiftId, branchId, auth.userId],
+          );
+        }
+
+        // Reuse existing customer with same phone digits in this branch or create a new one,
+        // ALWAYS placing/keeping them in Lista Negra (blacklist_blocked) with credit_limit = 0.
+        const existingCust = await client.query<{
+          id: string;
+          full_name: string;
+          current_debt: string;
+        }>(
+          `SELECT id, full_name, current_debt::text
+           FROM customers
+           WHERE branch_id = $1
+             AND regexp_replace(COALESCE(phone, ''), '[^0-9]+', '', 'g') = $2
+           LIMIT 1
+           FOR UPDATE`,
+          [branchId, phoneDigits],
+        );
+
+        let customerId: string;
+        let finalFullName: string;
+        let nextDebt: number;
+
+        if (existingCust.rows[0]) {
+          customerId = existingCust.rows[0].id;
+          finalFullName = d.fullName.trim() || existingCust.rows[0].full_name;
+          const prevDebt = Number(existingCust.rows[0].current_debt ?? "0");
+          nextDebt = Math.round((prevDebt + appliedAmount) * 100) / 100;
+          await client.query(
+            `UPDATE customers
+             SET full_name = $2,
+                 nickname = COALESCE($3, nickname),
+                 phone = $4,
+                 credit_status = 'blacklist_blocked',
+                 credit_limit = 0,
+                 current_debt = $5,
+                 status_reason = $6,
+                 updated_at = now()
+             WHERE id = $1 AND branch_id = $7`,
+            [
+              customerId,
+              finalFullName,
+              d.nickname?.trim() || null,
+              cleanedPhone,
+              nextDebt,
+              d.reason.trim(),
+              branchId,
+            ],
+          );
+        } else {
+          customerId = generateUuidV7();
+          finalFullName = d.fullName.trim();
+          nextDebt = appliedAmount;
+          await client.query(
+            `INSERT INTO customers (
+               id, branch_id, full_name, nickname, phone,
+               credit_status, credit_limit, current_debt, status_reason
+             ) VALUES ($1, $2, $3, $4, $5, 'blacklist_blocked', 0, $6, $7)`,
+            [
+              customerId,
+              branchId,
+              finalFullName,
+              d.nickname?.trim() || null,
+              cleanedPhone,
+              nextDebt,
+              d.reason.trim(),
+            ],
+          );
+        }
+
+        const ledgerNotes = `Deuda sin pago (Lista Negra): ${d.reason.trim()}`.slice(0, 200);
+        await client.query(
+          `INSERT INTO customer_credit_ledger (
+             id, branch_id, customer_id, cash_shift_id, sub_account_id,
+             entry_type, amount_delta, balance_after, notes, created_by, idempotency_key
+           ) VALUES ($1, $2, $3, $4, $5, 'charge', $6, $7, $8, $9, $10)`,
+          [
+            generateUuidV7(),
+            branchId,
+            customerId,
+            shiftId,
+            subAccountId,
+            appliedAmount,
+            nextDebt,
+            ledgerNotes,
+            auth.userId,
+            generateUuidV7(),
+          ],
+        );
+
+        const nextCredit = Math.round((credit + appliedAmount) * 100) / 100;
+        const settled = paid + nextCredit >= total - 0.01;
+        const closedStatus = paid > 0 ? "partial_credit" : "credit";
+
+        await client.query(
+          `UPDATE sub_accounts
+           SET customer_id = $2,
+               credit_amount = $3,
+               status = CASE WHEN $4 THEN $5 ELSE status END,
+               closed_at = CASE WHEN $4 THEN now() ELSE closed_at END,
+               closed_in_shift_id = CASE WHEN $4 THEN $6 ELSE closed_in_shift_id END,
+               version = version + 1,
+               updated_at = now()
+           WHERE id = $1 AND branch_id = $7`,
+          [subAccountId, customerId, nextCredit, settled, closedStatus, shiftId, branchId],
+        );
+
+        if (settled) {
+          const openLeft = await client.query<{ cnt: string }>(
+            `SELECT COUNT(*)::text AS cnt FROM sub_accounts WHERE table_session_id = $1 AND status = 'open'`,
+            [subRow.table_session_id],
+          );
+          if (Number(openLeft.rows[0]?.cnt ?? "0") === 0) {
+            await client.query(
+              `UPDATE table_sessions SET status = 'closed', closed_at = now() WHERE id = $1 AND status = 'open'`,
+              [subRow.table_session_id],
+            );
+          }
+        }
+
+        return {
+          customerId,
+          fullName: finalFullName,
+          phone: cleanedPhone,
+          creditStatus: "blacklist_blocked" as const,
+          amountCharged: appliedAmount,
+          newDebt: nextDebt,
+          subAccountClosed: settled,
+        };
+      });
+
+      broadcastCatalogChange(branchId, "BLACKLIST_DEBT_REGISTERED");
+      branchHub.broadcast({
+        type: "ORDER_UPDATED",
+        branchId,
+        originDeviceId: "server",
+        timestamp: new Date().toISOString(),
+        payload: { action: "BLACKLIST_DEBT_REGISTERED", subAccountId, customerId: result.customerId },
+      });
+      return reply.status(201).send(result);
+    } catch (err: unknown) {
+      const e = err as { statusCode?: number; code?: string; message?: string };
+      if (e.statusCode) {
+        return reply.status(e.statusCode).send({
+          error: e.code ?? "BLACKLIST_DEBT_FAILED",
+          message: e.message ?? "No se pudo registrar la deuda en Lista Negra.",
+        });
+      }
+      throw err;
+    }
   });
 }
 

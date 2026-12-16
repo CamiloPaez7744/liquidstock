@@ -73,6 +73,113 @@ export async function ensureBranchVaultAccount(
   return created.rows[0]!;
 }
 
+export interface BranchAccountLiveBalance {
+  id: string;
+  name: string;
+  code: string;
+  countsAsPhysicalCash: boolean;
+  isInternalVault: boolean;
+  currentBalance: number;
+}
+
+/**
+ * Computes the exact live treasury balance for every active payment method / account
+ * in the branch (Efectivo, Nequi, Datáfono, Bancos, Bodega), matching Libro Financiero.
+ */
+export async function computeBranchAccountBalances(
+  branchId: string,
+  client: DbClient = db,
+): Promise<{
+  accounts: BranchAccountLiveBalance[];
+  hadPreviousShifts: boolean;
+}> {
+  await ensureBranchVaultAccount(branchId, client);
+
+  const [
+    accountsRes,
+    payRes,
+    extRes,
+    expRes,
+    trOutRes,
+    trInRes,
+    firstShiftRes,
+  ] = await Promise.all([
+    client.query<{
+      id: string;
+      name: string;
+      code: string;
+      countsAsPhysicalCash: boolean;
+      isInternalVault: boolean;
+    }>(
+      `SELECT id, name, code,
+              counts_as_physical_cash AS "countsAsPhysicalCash",
+              is_internal_vault AS "isInternalVault"
+       FROM payment_methods
+       WHERE branch_id = $1 AND is_active = true
+       ORDER BY is_internal_vault ASC, counts_as_physical_cash DESC, sort_order ASC`,
+      [branchId],
+    ),
+    client.query<{ pm_id: string; total: string }>(
+      `SELECT payment_method_id AS pm_id, COALESCE(SUM(amount), 0)::text AS total
+       FROM payments WHERE branch_id = $1 GROUP BY payment_method_id`,
+      [branchId],
+    ),
+    client.query<{ pm_id: string; total: string }>(
+      `SELECT payment_method_id AS pm_id, COALESCE(SUM(amount), 0)::text AS total
+       FROM cash_extras WHERE branch_id = $1 GROUP BY payment_method_id`,
+      [branchId],
+    ),
+    client.query<{ pm_id: string; total: string }>(
+      `SELECT payment_method_id AS pm_id, COALESCE(SUM(amount), 0)::text AS total
+       FROM cash_expenses WHERE branch_id = $1 GROUP BY payment_method_id`,
+      [branchId],
+    ),
+    client.query<{ pm_id: string; total: string }>(
+      `SELECT from_payment_method_id AS pm_id, COALESCE(SUM(amount), 0)::text AS total
+       FROM cash_transfers WHERE branch_id = $1 GROUP BY from_payment_method_id`,
+      [branchId],
+    ),
+    client.query<{ pm_id: string; total: string }>(
+      `SELECT to_payment_method_id AS pm_id, COALESCE(SUM(amount), 0)::text AS total
+       FROM cash_transfers WHERE branch_id = $1 GROUP BY to_payment_method_id`,
+      [branchId],
+    ),
+    client.query<{ opening_float: string }>(
+      `SELECT opening_float::text FROM cash_shifts
+       WHERE branch_id = $1 ORDER BY opened_at ASC LIMIT 1`,
+      [branchId],
+    ),
+  ]);
+
+  const toMap = (rows: Array<{ pm_id: string; total: string }>) =>
+    new Map(rows.map((r) => [r.pm_id, Number(r.total)]));
+  const payMap = toMap(payRes.rows);
+  const extMap = toMap(extRes.rows);
+  const expMap = toMap(expRes.rows);
+  const trOutMap = toMap(trOutRes.rows);
+  const trInMap = toMap(trInRes.rows);
+  const hadPreviousShifts = firstShiftRes.rows.length > 0;
+  const initialCashFloat = Number(firstShiftRes.rows[0]?.opening_float ?? "0");
+  let assignedInitialFloat = false;
+
+  const accounts: BranchAccountLiveBalance[] = accountsRes.rows.map((acc) => {
+    const seedFloat = acc.countsAsPhysicalCash && !assignedInitialFloat ? initialCashFloat : 0;
+    if (acc.countsAsPhysicalCash && !assignedInitialFloat) assignedInitialFloat = true;
+    const totalIn =
+      seedFloat +
+      (payMap.get(acc.id) ?? 0) +
+      (extMap.get(acc.id) ?? 0) +
+      (trInMap.get(acc.id) ?? 0);
+    const totalOut = (expMap.get(acc.id) ?? 0) + (trOutMap.get(acc.id) ?? 0);
+    return {
+      ...acc,
+      currentBalance: Math.round((totalIn - totalOut) * 100) / 100,
+    };
+  });
+
+  return { accounts, hadPreviousShifts };
+}
+
 export interface OpenShiftStatus {
   shift: {
     id: string;
@@ -82,6 +189,8 @@ export interface OpenShiftStatus {
     openingFloat: number;
     expectedOpeningFloat: number;
     openingDiscrepancy: number;
+    openingByMethod: Record<string, unknown>;
+    openingDiscrepancyAlert: boolean;
   } | null;
   hoursOpen: number;
   isExpired24h: boolean;
@@ -101,11 +210,15 @@ export async function getBranchOpenShiftStatus(
       openingFloat: number;
       expectedOpeningFloat: number;
       openingDiscrepancy: number;
+      openingByMethod: Record<string, unknown>;
+      openingDiscrepancyAlert: boolean;
     }>(
       `SELECT id, branch_id AS "branchId", status, opened_at AS "openedAt",
               opening_float::float8 AS "openingFloat",
               COALESCE(expected_opening_float, 0)::float8 AS "expectedOpeningFloat",
-              COALESCE(opening_discrepancy, 0)::float8 AS "openingDiscrepancy"
+              COALESCE(opening_discrepancy, 0)::float8 AS "openingDiscrepancy",
+              COALESCE(opening_by_method, '{}'::jsonb) AS "openingByMethod",
+              COALESCE(opening_discrepancy_alert, false) AS "openingDiscrepancyAlert"
        FROM cash_shifts
        WHERE branch_id = $1 AND status = 'open'
        LIMIT 1`,

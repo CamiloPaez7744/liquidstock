@@ -40,6 +40,7 @@ export const DEFAULT_EXPENSE_CATEGORIES: DefaultCategoryDef[] = [
       { code: "hielo", name: "Hielo y Desechables" },
       { code: "transporte", name: "Transporte y Domicilios" },
       { code: "marketing", name: "Marketing y Eventos" },
+      { code: "comisiones_pago", name: "Comisiones Medios de Pago" },
     ],
   },
   {
@@ -56,7 +57,10 @@ export const DEFAULT_EXPENSE_CATEGORIES: DefaultCategoryDef[] = [
     code: "otros_egresos",
     name: "Otros Egresos",
     colorToken: "slate",
-    subcategories: [{ code: "otro", name: "Varios / Imprevistos" }],
+    subcategories: [
+      { code: "otro", name: "Varios / Imprevistos" },
+      { code: "ajuste_cuadre", name: "Ajustes y Cuadre de Caja" },
+    ],
   },
 ];
 
@@ -69,6 +73,7 @@ export const DEFAULT_INCOME_CATEGORIES: DefaultCategoryDef[] = [
       { code: "cover", name: "Cover / Entradas" },
       { code: "alquiler", name: "Alquiler y Eventos Privados" },
       { code: "personal", name: "Pago Consumo Personal" },
+      { code: "comisiones_pago", name: "Recargos Medios de Pago" },
     ],
   },
   {
@@ -155,6 +160,35 @@ export async function ensureDefaultFinanceCategories(
   await seedDirectionIfEmpty(client, branchId, "expense", DEFAULT_EXPENSE_CATEGORIES);
   await seedDirectionIfEmpty(client, branchId, "income", DEFAULT_INCOME_CATEGORIES);
 
+  // Ensure payment-method fee subcategories exist even on branches seeded before migration 018
+  await client.query(
+    `INSERT INTO finance_categories
+       (id, branch_id, direction, parent_id, code, name, color_token, sort_order, is_system, is_active)
+     SELECT $1, $2, 'expense', fc.id, 'comisiones_pago', 'Comisiones Medios de Pago', fc.color_token, 80, true, true
+     FROM finance_categories fc
+     WHERE fc.branch_id = $2 AND fc.direction = 'expense' AND fc.code = 'gastos_variables'
+     ON CONFLICT (branch_id, direction, code) WHERE code IS NOT NULL DO NOTHING`,
+    [generateUuidV7(), branchId],
+  );
+  await client.query(
+    `INSERT INTO finance_categories
+       (id, branch_id, direction, parent_id, code, name, color_token, sort_order, is_system, is_active)
+     SELECT $1, $2, 'income', fc.id, 'comisiones_pago', 'Recargos Medios de Pago', fc.color_token, 40, true, true
+     FROM finance_categories fc
+     WHERE fc.branch_id = $2 AND fc.direction = 'income' AND fc.code = 'ingresos_operativos'
+     ON CONFLICT (branch_id, direction, code) WHERE code IS NOT NULL DO NOTHING`,
+    [generateUuidV7(), branchId],
+  );
+  await client.query(
+    `INSERT INTO finance_categories
+       (id, branch_id, direction, parent_id, code, name, color_token, sort_order, is_system, is_active)
+     SELECT $1, $2, 'expense', fc.id, 'ajuste_cuadre', 'Ajustes y Cuadre de Caja', fc.color_token, 20, true, true
+     FROM finance_categories fc
+     WHERE fc.branch_id = $2 AND fc.direction = 'expense' AND fc.code = 'otros_egresos'
+     ON CONFLICT (branch_id, direction, code) WHERE code IS NOT NULL DO NOTHING`,
+    [generateUuidV7(), branchId],
+  );
+
   // Lazily backfill any legacy rows that have finance_category_id IS NULL
   await client.query(
     `UPDATE cash_expenses ce
@@ -168,8 +202,9 @@ export async function ensureDefaultFinanceCategories(
          WHEN ce.reference_type = 'ally_settlement' THEN 'aliados'
          WHEN ce.reference_type = 'staff_advance' THEN 'adelantos'
          WHEN ce.reference_type = 'staff_payroll' THEN 'nomina'
+         WHEN ce.reference_type = 'payment_fee' THEN 'comisiones_pago'
          WHEN ce.reference_type IN ('inventory_purchase', 'supplier_payment') THEN 'insumos'
-         WHEN ce.category IN ('servicios', 'insumos', 'nomina', 'mantenimiento', 'transporte', 'arriendo', 'aseo', 'hielo', 'marketing', 'software', 'impuestos', 'aliados', 'adelantos', 'artistas', 'otro') THEN ce.category
+         WHEN ce.category IN ('servicios', 'insumos', 'nomina', 'mantenimiento', 'transporte', 'arriendo', 'aseo', 'hielo', 'marketing', 'software', 'impuestos', 'aliados', 'adelantos', 'artistas', 'comisiones_pago', 'otro') THEN ce.category
          ELSE 'otro'
        END`,
     [branchId],
@@ -185,7 +220,8 @@ export async function ensureDefaultFinanceCategories(
        AND fc.direction = 'income'
        AND fc.code = CASE
          WHEN cx.reference_type = 'staff_payment' THEN 'personal'
-         WHEN cx.category IN ('cover', 'danos', 'propina', 'alquiler', 'ajuste', 'personal', 'otro') THEN cx.category
+         WHEN cx.reference_type = 'payment_fee' THEN 'comisiones_pago'
+         WHEN cx.category IN ('cover', 'danos', 'propina', 'alquiler', 'ajuste', 'personal', 'comisiones_pago', 'otro') THEN cx.category
          ELSE 'otro'
        END`,
     [branchId],
@@ -227,7 +263,13 @@ export async function resolveFinanceCategory(params: {
     if (params.referenceType === "ally_settlement") lookupCode = "aliados";
     else if (params.referenceType === "staff_advance") lookupCode = "adelantos";
     else if (params.referenceType === "staff_payroll") lookupCode = "nomina";
+    else if (params.referenceType === "payment_fee") lookupCode = "comisiones_pago";
     else if (
+      params.referenceType === "shift_open_discrepancy" ||
+      params.referenceType === "shift_close_discrepancy"
+    ) {
+      lookupCode = "ajuste_cuadre";
+    } else if (
       params.referenceType === "inventory_purchase" ||
       params.referenceType === "supplier_payment"
     ) {
@@ -235,6 +277,13 @@ export async function resolveFinanceCategory(params: {
     }
   } else if (params.referenceType === "staff_payment") {
     lookupCode = "personal";
+  } else if (params.referenceType === "payment_fee") {
+    lookupCode = "comisiones_pago";
+  } else if (
+    params.referenceType === "shift_open_discrepancy" ||
+    params.referenceType === "shift_close_discrepancy"
+  ) {
+    lookupCode = "ajuste";
   }
 
   const byCode = await client.query<{ id: string; code: string | null }>(
@@ -258,4 +307,185 @@ export async function resolveFinanceCategory(params: {
     [params.branchId, params.direction],
   );
   return { id: fallback.rows[0]?.id ?? null, legacyCode: lookupCode || "otro" };
+}
+
+/**
+ * Records a payment method surcharge (e.g. Datáfono / Bold commission) symmetrically
+ * in the Finance Ledger (Ingresos y Egresos):
+ *  1) Ingreso (cash_extras): surcharge collected from the customer on top of the sale
+ *  2) Egreso (cash_expenses): gateway/datáfono commission deducted by the processor
+ * Both are tagged under dedicated subcategories and reference the payment ID so the
+ * account's net balance matches the exact net deposit while giving full visibility in
+ * Libro Financiero (Ingresos y Egresos).
+ */
+export async function recordPaymentFeeLedgerEntries(
+  client: DbClient,
+  params: {
+    branchId: string;
+    cashShiftId: string | null;
+    paymentId: string;
+    paymentMethodId: string;
+    paymentMethodName: string;
+    feeAmount: number;
+    contextLabel: string;
+    userId: string;
+  },
+): Promise<void> {
+  const safeFee = Math.round(params.feeAmount * 100) / 100;
+  if (!(safeFee > 0)) return;
+
+  const [incomeCat, expenseCat] = await Promise.all([
+    resolveFinanceCategory({
+      branchId: params.branchId,
+      direction: "income",
+      legacyCategory: "comisiones_pago",
+      referenceType: "payment_fee",
+      client,
+    }),
+    resolveFinanceCategory({
+      branchId: params.branchId,
+      direction: "expense",
+      legacyCategory: "comisiones_pago",
+      referenceType: "payment_fee",
+      client,
+    }),
+  ]);
+
+  const incomeDesc = `Recargo comisión ${params.paymentMethodName} (${params.contextLabel})`.slice(0, 200);
+  const expenseDesc = `Comisión pasarela ${params.paymentMethodName} (${params.contextLabel})`.slice(0, 200);
+
+  await client.query(
+    `INSERT INTO cash_extras (
+       id, branch_id, cash_shift_id, payment_method_id,
+       category, finance_category_id, description, amount,
+       reference_type, reference_id, created_by
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'payment_fee', $9, $10)`,
+    [
+      generateUuidV7(),
+      params.branchId,
+      params.cashShiftId,
+      params.paymentMethodId,
+      incomeCat.legacyCode,
+      incomeCat.id,
+      incomeDesc,
+      safeFee,
+      params.paymentId,
+      params.userId,
+    ],
+  );
+
+  await client.query(
+    `INSERT INTO cash_expenses (
+       id, branch_id, cash_shift_id, payment_method_id,
+       category, finance_category_id, description, amount,
+       reference_type, reference_id, created_by
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'payment_fee', $9, $10)`,
+    [
+      generateUuidV7(),
+      params.branchId,
+      params.cashShiftId,
+      params.paymentMethodId,
+      expenseCat.legacyCode,
+      expenseCat.id,
+      expenseDesc,
+      safeFee,
+      params.paymentId,
+      params.userId,
+    ],
+  );
+}
+
+/**
+ * Records a shift open or close balance discrepancy (sobrante -> cash_extras Ingreso,
+ * faltante -> cash_expenses Egreso) for any payment method so Libro Financiero stays
+ * 100% synchronized with the real counted/verified money in every account.
+ */
+export async function recordShiftDiscrepancyLedgerEntry(
+  client: DbClient,
+  params: {
+    branchId: string;
+    /** NULL on shift open so the newly opened shift's own expected cash doesn't double-subtract */
+    cashShiftIdForRow: string | null;
+    shiftId: string;
+    phase: "open" | "close";
+    paymentMethodId: string;
+    paymentMethodName: string;
+    expectedAmount: number;
+    declaredAmount: number;
+    discrepancy: number;
+    userId: string;
+    notes?: string | null;
+  },
+): Promise<{ entryId: string; direction: "in" | "out"; amount: number } | null> {
+  const diff = Math.round(params.discrepancy * 100) / 100;
+  if (Math.abs(diff) < 0.01) return null;
+
+  const isSurplus = diff > 0;
+  const absAmount = Math.abs(diff);
+  const referenceType =
+    params.phase === "open" ? "shift_open_discrepancy" : "shift_close_discrepancy";
+  const phaseLabel = params.phase === "open" ? "apertura" : "cierre";
+  const kindLabel = isSurplus ? "sobrante" : "faltante";
+  const fmt = (n: number) => `$${Math.round(n).toLocaleString("es-CO")}`;
+  const noteSuffix = params.notes?.trim() ? ` · ${params.notes.trim()}` : "";
+  const description =
+    `Ajuste ${kindLabel} ${phaseLabel} · ${params.paymentMethodName} (esperado ${fmt(params.expectedAmount)}, real ${fmt(params.declaredAmount)})${noteSuffix}`.slice(
+      0,
+      200,
+    );
+
+  const resolvedCat = await resolveFinanceCategory({
+    branchId: params.branchId,
+    direction: isSurplus ? "income" : "expense",
+    legacyCategory: isSurplus ? "ajuste" : "ajuste_cuadre",
+    referenceType,
+    client,
+  });
+
+  const entryId = generateUuidV7();
+  if (isSurplus) {
+    await client.query(
+      `INSERT INTO cash_extras (
+         id, branch_id, cash_shift_id, payment_method_id,
+         category, finance_category_id, description, amount,
+         reference_type, reference_id, created_by
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [
+        entryId,
+        params.branchId,
+        params.cashShiftIdForRow,
+        params.paymentMethodId,
+        resolvedCat.legacyCode,
+        resolvedCat.id,
+        description,
+        absAmount,
+        referenceType,
+        params.shiftId,
+        params.userId,
+      ],
+    );
+    return { entryId, direction: "in", amount: absAmount };
+  }
+
+  await client.query(
+    `INSERT INTO cash_expenses (
+       id, branch_id, cash_shift_id, payment_method_id,
+       category, finance_category_id, description, amount,
+       reference_type, reference_id, created_by
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    [
+      entryId,
+      params.branchId,
+      params.cashShiftIdForRow,
+      params.paymentMethodId,
+      resolvedCat.legacyCode,
+      resolvedCat.id,
+      description,
+      absAmount,
+      referenceType,
+      params.shiftId,
+      params.userId,
+    ],
+  );
+  return { entryId, direction: "out", amount: absAmount };
 }

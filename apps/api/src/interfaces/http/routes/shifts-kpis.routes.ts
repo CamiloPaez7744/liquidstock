@@ -18,9 +18,11 @@ import {
 } from "../../../infrastructure/db/finance-analytics.js";
 import {
   ensureDefaultFinanceCategories,
+  recordShiftDiscrepancyLedgerEntry,
   resolveFinanceCategory,
 } from "../../../infrastructure/db/finance-categories.js";
 import {
+  computeBranchAccountBalances,
   ensureBranchVaultAccount,
   getBranchOpenShiftStatus,
 } from "../../../infrastructure/db/treasury.js";
@@ -98,9 +100,11 @@ async function computeShiftLiveReport(client: DbClient, branchId: string, shiftI
       counts_as_physical_cash: boolean;
       payment_purpose: "sale_payment" | "credit_repayment";
       amount: string;
+      fee_amount: string;
     }>(
       `SELECT p.payment_method_id, pm.name AS payment_method_name,
-              pm.counts_as_physical_cash, p.payment_purpose, p.amount::text
+              pm.counts_as_physical_cash, p.payment_purpose,
+              p.amount::text, COALESCE(p.fee_amount, 0)::text AS fee_amount
        FROM payments p
        JOIN payment_methods pm ON pm.id = p.payment_method_id
        WHERE p.cash_shift_id = $1`,
@@ -130,6 +134,7 @@ async function computeShiftLiveReport(client: DbClient, branchId: string, shiftI
     countsAsPhysicalCash: p.counts_as_physical_cash,
     purpose: p.payment_purpose,
     amount: Number(p.amount),
+    feeAmount: Number(p.fee_amount ?? "0"),
   }));
 
   const closure = calculateCashShiftClosure({
@@ -162,15 +167,18 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
     const auth = await requireBranchModulePermission(request, reply, branchId, "cash", "view");
     if (!auth) return;
 
-    const [shiftStatus, vaultAccount] = await Promise.all([
+    const [shiftStatus, vaultAccount, liveBalances] = await Promise.all([
       getBranchOpenShiftStatus(branchId),
       ensureBranchVaultAccount(branchId),
+      computeBranchAccountBalances(branchId),
     ]);
 
     if (!shiftStatus.shift) {
       return {
         activeShift: null,
         lastClosedCashLeft: shiftStatus.lastClosedCashLeft,
+        expectedAccountBalances: liveBalances.accounts,
+        hadPreviousShifts: liveBalances.hadPreviousShifts,
         vaultAccount,
       };
     }
@@ -248,6 +256,8 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       return {
         activeShift: null,
         lastClosedCashLeft: shiftStatus.lastClosedCashLeft,
+        expectedAccountBalances: liveBalances.accounts,
+        hadPreviousShifts: liveBalances.hadPreviousShifts,
         vaultAccount,
       };
     }
@@ -278,6 +288,8 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         isExpired24h: shiftStatus.isExpired24h,
         expectedOpeningFloat: shiftStatus.shift.expectedOpeningFloat,
         openingDiscrepancy: shiftStatus.shift.openingDiscrepancy,
+        openingByMethod: shiftStatus.shift.openingByMethod,
+        openingDiscrepancyAlert: shiftStatus.shift.openingDiscrepancyAlert,
         emptyOpenAccountsCount: Number(emptyOpenRes.rows[0]?.empty_count ?? "0"),
         shiftExpenses: expRes.rows,
         shiftExtras: extRes.rows,
@@ -287,6 +299,10 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         },
       },
       lastClosedCashLeft: shiftStatus.lastClosedCashLeft,
+      expectedAccountBalances: liveBalances.accounts.map((a) =>
+        a.countsAsPhysicalCash ? { ...a, currentBalance: adjustedExpectedPhysicalCash } : a,
+      ),
+      hadPreviousShifts: liveBalances.hadPreviousShifts,
       vaultAccount,
     };
   });
@@ -300,6 +316,8 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       .object({
         userId: z.string().uuid().optional(),
         openingFloat: boundedMoneyNonNegSchema.default(0),
+        declaredByMethod: z.record(boundedMoneyNonNegSchema).optional(),
+        syncDiscrepanciesToLedger: z.boolean().default(false),
         notes: z.string().max(240).optional().nullable(),
       })
       .safeParse(request.body);
@@ -318,13 +336,107 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       Math.round((body.data.openingFloat - expectedOpeningFloat) * 100) / 100;
     const id = generateUuidV7();
 
+    type MethodAuditEntry = {
+      paymentMethodId: string;
+      name: string;
+      countsAsPhysicalCash: boolean;
+      isInternalVault: boolean;
+      expected: number;
+      declared: number;
+      discrepancy: number;
+      syncedToLedger: boolean;
+    };
+    const openingAudit: Record<string, MethodAuditEntry> = {};
+    let openingDiscrepancyAlert = false;
+    const syncedAdjustments: Array<{
+      paymentMethodId: string;
+      paymentMethodName: string;
+      direction: "in" | "out";
+      amount: number;
+    }> = [];
+
     try {
       await withTransaction(async (client) => {
-        await ensureBranchVaultAccount(branchId, client);
+        const liveBalances = await computeBranchAccountBalances(branchId, client);
+        const declaredMap = body.data.declaredByMethod ?? {};
+        let assignedPrimaryCash = false;
+
+        for (const acc of liveBalances.accounts) {
+          const isPrimaryCash = acc.countsAsPhysicalCash && !assignedPrimaryCash;
+          if (isPrimaryCash) assignedPrimaryCash = true;
+
+          const hasExplicitDeclared = Object.prototype.hasOwnProperty.call(declaredMap, acc.id);
+          if (!isPrimaryCash && !hasExplicitDeclared) continue;
+
+          const expected = isPrimaryCash
+            ? liveBalances.hadPreviousShifts
+              ? expectedOpeningFloat
+              : 0
+            : acc.currentBalance;
+          const declared = hasExplicitDeclared
+            ? Math.round(declaredMap[acc.id]! * 100) / 100
+            : Math.round(body.data.openingFloat * 100) / 100;
+          const discrepancy = Math.round((declared - expected) * 100) / 100;
+
+          // Flag alert if there is a discrepancy on any returning shift (or digital account mismatch)
+          if (Math.abs(discrepancy) >= 1 && liveBalances.hadPreviousShifts) {
+            openingDiscrepancyAlert = true;
+          }
+
+          // On the very first shift, primary cash opening_float already seeds computeBranchAccountBalances.
+          // Every other account (or any shift after the first) gets synced directly to Ingresos / Egresos!
+          const shouldSyncRow =
+            body.data.syncDiscrepanciesToLedger &&
+            Math.abs(discrepancy) >= 0.01 &&
+            !(isPrimaryCash && !liveBalances.hadPreviousShifts);
+
+          let syncedToLedger = false;
+          if (shouldSyncRow) {
+            const adj = await recordShiftDiscrepancyLedgerEntry(client, {
+              branchId,
+              cashShiftIdForRow: null,
+              shiftId: id,
+              phase: "open",
+              paymentMethodId: acc.id,
+              paymentMethodName: acc.name,
+              expectedAmount: expected,
+              declaredAmount: declared,
+              discrepancy,
+              userId: auth.userId,
+              notes: body.data.notes,
+            });
+            if (adj) {
+              syncedToLedger = true;
+              syncedAdjustments.push({
+                paymentMethodId: acc.id,
+                paymentMethodName: acc.name,
+                direction: adj.direction,
+                amount: adj.amount,
+              });
+            }
+          }
+
+          openingAudit[acc.id] = {
+            paymentMethodId: acc.id,
+            name: acc.name,
+            countsAsPhysicalCash: acc.countsAsPhysicalCash,
+            isInternalVault: acc.isInternalVault,
+            expected,
+            declared,
+            discrepancy,
+            syncedToLedger,
+          };
+        }
+
+        if (Math.abs(openingDiscrepancy) >= 1 && liveBalances.hadPreviousShifts) {
+          openingDiscrepancyAlert = true;
+        }
+
         await client.query(
           `INSERT INTO cash_shifts
-             (id, branch_id, opened_by, status, opening_float, expected_opening_float, opening_discrepancy, notes)
-           VALUES ($1, $2, $3, 'open', $4, $5, $6, $7)`,
+             (id, branch_id, opened_by, status, opening_float, expected_opening_float,
+              opening_discrepancy, opening_by_method, opening_discrepancy_alert, notes)
+           VALUES ($1, $2, $3, 'open', $4, $5, $6, $7::jsonb, $8, $9)`,
           [
             id,
             branchId,
@@ -332,6 +444,8 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
             body.data.openingFloat,
             expectedOpeningFloat,
             openingDiscrepancy,
+            JSON.stringify(openingAudit),
+            openingDiscrepancyAlert,
             body.data.notes?.trim() || null,
           ],
         );
@@ -357,10 +471,17 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       branchId,
       originDeviceId: "pos",
       timestamp: new Date().toISOString(),
-      payload: { action: "OPENED", shiftId: id, openingDiscrepancy },
+      payload: { action: "OPENED", shiftId: id, openingDiscrepancy, openingDiscrepancyAlert },
     });
 
-    return reply.status(201).send({ id, expectedOpeningFloat, openingDiscrepancy });
+    return reply.status(201).send({
+      id,
+      expectedOpeningFloat,
+      openingDiscrepancy,
+      openingByMethod: openingAudit,
+      openingDiscrepancyAlert,
+      syncedAdjustments,
+    });
   });
 
   // Partial / With-Debts Cash Shift Closure (+ Auto-clean $0 open tables + Optional Vault transfer)
@@ -374,6 +495,7 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         userId: z.string().uuid().optional(),
         declaredPhysicalCash: boundedMoneyNonNegSchema,
         declaredByMethod: z.record(boundedMoneyNonNegSchema).optional(),
+        syncDiscrepanciesToLedger: z.boolean().default(false),
         transferToVaultAmount: boundedMoneyNonNegSchema.default(0),
         notes: z.string().max(400).optional().nullable(),
         openNextShiftFloat: boundedMoneyNonNegSchema.optional(),
@@ -506,6 +628,84 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         r.cashDiscrepancy =
           Math.round((body.data.declaredPhysicalCash - r.expectedPhysicalCash) * 100) / 100;
 
+        // 2b) Per-payment-method closing validation & optional Ingresos/Egresos discrepancy sync
+        const liveBalancesBeforeClose = await computeBranchAccountBalances(branchId, client);
+        const declaredMap = body.data.declaredByMethod ?? {};
+        type CloseMethodAudit = {
+          paymentMethodId: string;
+          name: string;
+          countsAsPhysicalCash: boolean;
+          isInternalVault: boolean;
+          expected: number;
+          declared: number;
+          discrepancy: number;
+          syncedToLedger: boolean;
+        };
+        const closingAudit: Record<string, CloseMethodAudit> = {};
+        let closingDiscrepancyAlert = Math.abs(r.cashDiscrepancy) >= 1;
+        const syncedAdjustments: Array<{
+          paymentMethodId: string;
+          paymentMethodName: string;
+          direction: "in" | "out";
+          amount: number;
+        }> = [];
+        let assignedPrimaryCash = false;
+
+        for (const acc of liveBalancesBeforeClose.accounts) {
+          const isPrimaryCash = acc.countsAsPhysicalCash && !assignedPrimaryCash;
+          if (isPrimaryCash) assignedPrimaryCash = true;
+
+          const hasExplicitDeclared = Object.prototype.hasOwnProperty.call(declaredMap, acc.id);
+          if (!isPrimaryCash && !hasExplicitDeclared) continue;
+
+          const expected = isPrimaryCash ? r.expectedPhysicalCash : acc.currentBalance;
+          const declared = isPrimaryCash
+            ? Math.round(body.data.declaredPhysicalCash * 100) / 100
+            : Math.round(declaredMap[acc.id]! * 100) / 100;
+          const discrepancy = Math.round((declared - expected) * 100) / 100;
+
+          if (Math.abs(discrepancy) >= 1) {
+            closingDiscrepancyAlert = true;
+          }
+
+          let syncedToLedger = false;
+          if (body.data.syncDiscrepanciesToLedger && Math.abs(discrepancy) >= 0.01) {
+            const adj = await recordShiftDiscrepancyLedgerEntry(client, {
+              branchId,
+              cashShiftIdForRow: shiftId,
+              shiftId,
+              phase: "close",
+              paymentMethodId: acc.id,
+              paymentMethodName: acc.name,
+              expectedAmount: expected,
+              declaredAmount: declared,
+              discrepancy,
+              userId: auth.userId,
+              notes: body.data.notes,
+            });
+            if (adj) {
+              syncedToLedger = true;
+              syncedAdjustments.push({
+                paymentMethodId: acc.id,
+                paymentMethodName: acc.name,
+                direction: adj.direction,
+                amount: adj.amount,
+              });
+            }
+          }
+
+          closingAudit[acc.id] = {
+            paymentMethodId: acc.id,
+            name: acc.name,
+            countsAsPhysicalCash: acc.countsAsPhysicalCash,
+            isInternalVault: acc.isInternalVault,
+            expected,
+            declared,
+            discrepancy,
+            syncedToLedger,
+          };
+        }
+
         // 3) Optional transfer from cash register drawer to internal "Bodega" vault
         const requestedTransfer = Math.min(
           body.data.declaredPhysicalCash,
@@ -552,9 +752,11 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
                declared_physical_cash = $11,
                cash_discrepancy = $12,
                declared_by_method = $13::jsonb,
-               transfer_to_vault_amount = $14,
-               closing_cash_left = $15,
-               notes = $16
+               closing_by_method = $14::jsonb,
+               closing_discrepancy_alert = $15,
+               transfer_to_vault_amount = $16,
+               closing_cash_left = $17,
+               notes = $18
            WHERE id = $1`,
           [
             shiftId,
@@ -570,6 +772,8 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
             r.declaredPhysicalCash,
             r.cashDiscrepancy,
             JSON.stringify(body.data.declaredByMethod ?? {}),
+            JSON.stringify(closingAudit),
+            closingDiscrepancyAlert,
             transferToVault,
             closingCashLeft,
             body.data.notes ?? null,
@@ -601,6 +805,9 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
           closingCashLeft,
           cleanedEmptyAccountsCount: cleanedSubs.rowCount ?? 0,
           cleanedEmptyTablesCount: cleanedSessions.rowCount ?? 0,
+          closingByMethod: closingAudit,
+          closingDiscrepancyAlert,
+          syncedAdjustments,
           report: r,
         };
       });
@@ -2854,6 +3061,14 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       debtorsRes,
       salesEvolutionRes,
       foamEvolutionRes,
+      cogsAndLossesRes,
+      allyAndVoidsRes,
+      opExRes,
+      staffAbsorbedRes,
+      cashDiffRes,
+      productProfitRes,
+      peakDaysRes,
+      inventoryValuationRes,
     ] = await Promise.all([
       db.query<{
         totalNetSales: number;
@@ -3006,6 +3221,142 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
          ORDER BY bucket ASC`,
         [branchId, evolutionStart.toISOString(), evolutionBucketFormat, timeZone],
       ),
+      db.query<{
+        inventoryCogs: number;
+        foamLossCost: number;
+        wasteCost: number;
+        shrinkageCost: number;
+      }>(
+        `SELECT
+           COALESCE(SUM(CASE
+             WHEN movement_type = 'sale' THEN ABS(quantity_delta_base) * unit_cost_base
+             WHEN movement_type = 'sale_void_reversal' THEN -ABS(quantity_delta_base) * unit_cost_base
+             ELSE 0
+           END), 0)::float8 AS "inventoryCogs",
+           COALESCE(SUM(CASE
+             WHEN movement_type = 'sale' THEN pour_loss_qty_base * unit_cost_base
+             ELSE 0
+           END), 0)::float8 AS "foamLossCost",
+           COALESCE(SUM(CASE
+             WHEN movement_type = 'waste' THEN ABS(quantity_delta_base) * unit_cost_base
+             ELSE 0
+           END), 0)::float8 AS "wasteCost",
+           COALESCE(SUM(CASE
+             WHEN movement_type = 'manual_adjustment' AND quantity_delta_base < 0 THEN ABS(quantity_delta_base) * unit_cost_base
+             ELSE 0
+           END), 0)::float8 AS "shrinkageCost"
+         FROM inventory_ledger
+         WHERE branch_id = $1 AND created_at >= $2::timestamptz`,
+        [branchId, currentStartIso],
+      ),
+      db.query<{
+        allyCogs: number;
+        grossSales: number;
+        voidCount: number;
+        voidAmount: number;
+      }>(
+        `SELECT
+           COALESCE(SUM(CASE WHEN status = 'active' THEN ally_payout_snap * quantity ELSE 0 END), 0)::float8 AS "allyCogs",
+           COALESCE(SUM(CASE WHEN status = 'active' THEN unit_price_snap * quantity ELSE 0 END), 0)::float8 AS "grossSales",
+           COUNT(*) FILTER (WHERE status = 'voided')::int AS "voidCount",
+           COALESCE(SUM(CASE WHEN status = 'voided' THEN unit_price_snap * quantity ELSE 0 END), 0)::float8 AS "voidAmount"
+         FROM order_items
+         WHERE branch_id = $1 AND created_at >= $2::timestamptz`,
+        [branchId, currentStartIso],
+      ),
+      db.query<{ operatingExpenses: number }>(
+        `SELECT COALESCE(SUM(amount), 0)::float8 AS "operatingExpenses"
+         FROM cash_expenses
+         WHERE branch_id = $1
+           AND created_at >= $2::timestamptz
+           AND (reference_type IS NULL OR reference_type NOT IN ('inventory_purchase', 'supplier_payment', 'ally_settlement', 'payment_fee', 'shift_open_discrepancy', 'shift_close_discrepancy'))`,
+        [branchId, currentStartIso],
+      ),
+      db.query<{ staffAbsorbedCost: number }>(
+        `SELECT COALESCE(SUM(CASE WHEN cost_total_snap > 0 THEN cost_total_snap ELSE settled_entries_total END), 0)::float8 AS "staffAbsorbedCost"
+         FROM staff_settlements
+         WHERE branch_id = $1
+           AND created_at >= $2::timestamptz
+           AND settlement_mode = 'business_absorbed'`,
+        [branchId, currentStartIso],
+      ),
+      db.query<{
+        netCashDiscrepancy: number;
+        cashShortageTotal: number;
+        shortageShiftsCount: number;
+      }>(
+        `SELECT
+           COALESCE(SUM(cash_discrepancy), 0)::float8 AS "netCashDiscrepancy",
+           COALESCE(SUM(CASE WHEN cash_discrepancy < 0 THEN ABS(cash_discrepancy) ELSE 0 END), 0)::float8 AS "cashShortageTotal",
+           COUNT(*) FILTER (WHERE cash_discrepancy < 0)::int AS "shortageShiftsCount"
+         FROM cash_shifts
+         WHERE branch_id = $1 AND status = 'closed' AND closed_at >= $2::timestamptz`,
+        [branchId, currentStartIso],
+      ),
+      db.query<{
+        productId: string | null;
+        productName: string;
+        unitsSold: number;
+        revenue: number;
+        cost: number;
+      }>(
+        `WITH item_costs AS (
+           SELECT reference_id AS order_item_id,
+                  COALESCE(SUM(ABS(quantity_delta_base) * unit_cost_base), 0) AS inv_cost
+           FROM inventory_ledger
+           WHERE branch_id = $1 AND movement_type = 'sale' AND reference_type = 'order_item'
+             AND created_at >= $2::timestamptz
+           GROUP BY reference_id
+         )
+         SELECT
+           oi.menu_product_id AS "productId",
+           oi.product_name_snap AS "productName",
+           SUM(oi.quantity)::int AS "unitsSold",
+           SUM(oi.line_total)::float8 AS "revenue",
+           COALESCE(SUM(COALESCE(ic.inv_cost, 0) + (oi.ally_payout_snap * oi.quantity)), 0)::float8 AS "cost"
+         FROM order_items oi
+         LEFT JOIN item_costs ic ON ic.order_item_id = oi.id
+         WHERE oi.branch_id = $1 AND oi.status = 'active' AND oi.created_at >= $2::timestamptz
+         GROUP BY oi.menu_product_id, oi.product_name_snap
+         ORDER BY "revenue" DESC
+         LIMIT 20`,
+        [branchId, currentStartIso],
+      ),
+      db.query<{ isoDay: number; netSales: number; tickets: number }>(
+        `SELECT
+           EXTRACT(ISODOW FROM (oi.created_at AT TIME ZONE $3))::int AS "isoDay",
+           COALESCE(SUM(oi.line_total), 0)::float8 AS "netSales",
+           COUNT(DISTINCT oi.sub_account_id)::int AS "tickets"
+         FROM order_items oi
+         WHERE oi.branch_id = $1 AND oi.status = 'active' AND oi.created_at >= $2::timestamptz
+         GROUP BY "isoDay"
+         ORDER BY "isoDay" ASC`,
+        [branchId, currentStartIso, timeZone],
+      ),
+      db.query<{
+        id: string;
+        name: string;
+        baseUnit: "ml" | "g" | "unit";
+        currentStockBase: number;
+        stockValue: number;
+        soldBaseInPeriod: number;
+      }>(
+        `SELECT
+           ii.id,
+           ii.name,
+           ii.base_unit AS "baseUnit",
+           ii.current_stock_base::float8 AS "currentStockBase",
+           (GREATEST(0, ii.current_stock_base) * ii.avg_unit_cost_base)::float8 AS "stockValue",
+           COALESCE((
+             SELECT SUM(ABS(il.quantity_delta_base))
+             FROM inventory_ledger il
+             WHERE il.inventory_item_id = ii.id AND il.movement_type = 'sale' AND il.created_at >= $2::timestamptz
+           ), 0)::float8 AS "soldBaseInPeriod"
+         FROM inventory_items ii
+         WHERE ii.branch_id = $1 AND ii.is_active = true AND ii.current_stock_base > 0
+         ORDER BY "stockValue" DESC`,
+        [branchId, currentStartIso],
+      ),
     ]);
 
     const summary = summaryRes.rows[0] ?? {
@@ -3095,6 +3446,119 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
       }
     }
 
+    // Profitability (P&L) & Loss Radar calculations
+    const round2 = (v: number) => Math.round(v * 100) / 100;
+    const round1 = (v: number) => Math.round(v * 10) / 10;
+
+    const cogsRow = cogsAndLossesRes.rows[0] ?? {
+      inventoryCogs: 0,
+      foamLossCost: 0,
+      wasteCost: 0,
+      shrinkageCost: 0,
+    };
+    const allyVoidRow = allyAndVoidsRes.rows[0] ?? {
+      allyCogs: 0,
+      grossSales: 0,
+      voidCount: 0,
+      voidAmount: 0,
+    };
+    const operatingExpenses = round2(opExRes.rows[0]?.operatingExpenses ?? 0);
+    const staffAbsorbedCost = round2(staffAbsorbedRes.rows[0]?.staffAbsorbedCost ?? 0);
+    const cashDiffRow = cashDiffRes.rows[0] ?? {
+      netCashDiscrepancy: 0,
+      cashShortageTotal: 0,
+      shortageShiftsCount: 0,
+    };
+
+    const inventoryCogs = round2(Math.max(0, cogsRow.inventoryCogs));
+    const allyCogs = round2(Math.max(0, allyVoidRow.allyCogs));
+    const totalCogs = round2(inventoryCogs + allyCogs);
+    const grossProfit = round2(summary.totalNetSales - totalCogs);
+    const grossMarginPct =
+      summary.totalNetSales > 0 ? round1((grossProfit / summary.totalNetSales) * 100) : null;
+
+    const foamLossCost = round2(cogsRow.foamLossCost);
+    const wasteCost = round2(cogsRow.wasteCost);
+    const shrinkageCost = round2(cogsRow.shrinkageCost);
+    const cashShortageTotal = round2(cashDiffRow.cashShortageTotal);
+    const directOperationalLosses = round2(
+      wasteCost + shrinkageCost + cashShortageTotal + staffAbsorbedCost,
+    );
+
+    const netProfit = round2(grossProfit - operatingExpenses - directOperationalLosses);
+    const netMarginPct =
+      summary.totalNetSales > 0 ? round1((netProfit / summary.totalNetSales) * 100) : null;
+    const totalCostsAndExpenses = round2(totalCogs + operatingExpenses + directOperationalLosses);
+    const roiPct =
+      totalCostsAndExpenses > 0 ? round1((netProfit / totalCostsAndExpenses) * 100) : null;
+
+    const fixedAndLosses = round2(operatingExpenses + directOperationalLosses);
+    const breakEvenSales =
+      grossMarginPct !== null && grossMarginPct > 0
+        ? round2(fixedAndLosses / (grossMarginPct / 100))
+        : null;
+    const breakEvenCoveragePct =
+      breakEvenSales !== null && breakEvenSales > 0
+        ? round1((summary.totalNetSales / breakEvenSales) * 100)
+        : null;
+
+    const totalLeakageAmount = round2(
+      foamLossCost +
+        wasteCost +
+        shrinkageCost +
+        summary.totalDiscounts +
+        cashShortageTotal +
+        staffAbsorbedCost,
+    );
+    const leakagePctOfGrossSales =
+      allyVoidRow.grossSales > 0
+        ? round1((totalLeakageAmount / allyVoidRow.grossSales) * 100)
+        : 0;
+
+    const productMargins = productProfitRes.rows.map((p) => {
+      const revenue = round2(p.revenue);
+      const cost = round2(p.cost);
+      const profit = round2(revenue - cost);
+      const marginPct = revenue > 0 ? round1((profit / revenue) * 100) : 0;
+      return {
+        productId: p.productId ?? p.productName,
+        productName: p.productName,
+        unitsSold: p.unitsSold,
+        revenue,
+        cost,
+        profit,
+        marginPct,
+      };
+    });
+
+    const dayLabels = ["", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"];
+    const peakMap = new Map(peakDaysRes.rows.map((r) => [r.isoDay, r]));
+    const salesByWeekday = [1, 2, 3, 4, 5, 6, 7].map((isoDay) => ({
+      isoDay,
+      label: dayLabels[isoDay]!,
+      netSales: round2(peakMap.get(isoDay)?.netSales ?? 0),
+      tickets: peakMap.get(isoDay)?.tickets ?? 0,
+    }));
+
+    const totalInventoryValue = round2(
+      inventoryValuationRes.rows.reduce((sum, r) => sum + (r.stockValue || 0), 0),
+    );
+    const idleInventoryItems = inventoryValuationRes.rows
+      .filter((r) => r.soldBaseInPeriod <= 0 && r.stockValue > 0)
+      .slice(0, 8)
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        baseUnit: r.baseUnit,
+        currentStockBase: r.currentStockBase,
+        stockValue: round2(r.stockValue),
+      }));
+
+    const avgTicket =
+      summary.totalTickets > 0 ? round2(summary.totalNetSales / summary.totalTickets) : 0;
+    const avgUnitsPerTicket =
+      summary.totalTickets > 0 ? round1(summary.totalUnitsSold / summary.totalTickets) : 0;
+
     return {
       period,
       periodLabel,
@@ -3110,6 +3574,52 @@ export async function registerShiftsAndKpisRoutes(app: FastifyInstance) {
         unitsPct: calcDeltaPct(summary.totalUnitsSold, prevSummary.totalUnitsSold),
         ticketsPct: calcDeltaPct(summary.totalTickets, prevSummary.totalTickets),
         foamPct: calcDeltaPct(foam, prevFoam),
+      },
+      profitability: {
+        grossSales: round2(allyVoidRow.grossSales),
+        netSales: round2(summary.totalNetSales),
+        inventoryCogs,
+        allyCogs,
+        totalCogs,
+        grossProfit,
+        grossMarginPct,
+        operatingExpenses,
+        directOperationalLosses,
+        netProfit,
+        netMarginPct,
+        roiPct,
+        breakEvenSales,
+        breakEvenCoveragePct,
+        avgTicket,
+        avgUnitsPerTicket,
+      },
+      lossRadar: {
+        foamLossCost,
+        wasteCost,
+        shrinkageCost,
+        discountsAmount: round2(summary.totalDiscounts),
+        voidCount: allyVoidRow.voidCount,
+        voidAmount: round2(allyVoidRow.voidAmount),
+        cashShortageTotal,
+        netCashDiscrepancy: round2(cashDiffRow.netCashDiscrepancy),
+        shortageShiftsCount: cashDiffRow.shortageShiftsCount,
+        staffAbsorbedCost,
+        totalLeakageAmount,
+        leakagePctOfGrossSales,
+      },
+      productMargins,
+      salesByWeekday,
+      inventoryCapital: {
+        totalInventoryValue,
+        idleItemsCount: inventoryValuationRes.rows.filter(
+          (r) => r.soldBaseInPeriod <= 0 && r.stockValue > 0,
+        ).length,
+        idleInventoryValue: round2(
+          inventoryValuationRes.rows
+            .filter((r) => r.soldBaseInPeriod <= 0 && r.stockValue > 0)
+            .reduce((sum, r) => sum + (r.stockValue || 0), 0),
+        ),
+        idleItems: idleInventoryItems,
       },
       evolution,
       salesByCategory: byCategoryRes.rows,
