@@ -185,6 +185,66 @@ export function buildComboPresentationForExplosion(
   };
 }
 
+/**
+ * Checks whether a combo template is currently within its optional temporary / event schedule
+ * (validFrom..validUntil calendar dates, daysOfWeek, and optional startTime..endTime including overnight).
+ */
+export function isComboTemplateScheduledAt(
+  template: Pick<
+    ComboTemplate,
+    "isActive" | "validFrom" | "validUntil" | "daysOfWeek" | "startTime" | "endTime"
+  >,
+  clock: {
+    isoDayOfWeek: number;
+    currentTimeHHMM: string;
+    currentDateYYYYMMDD?: string;
+  },
+): boolean {
+  if (!template.isActive) return false;
+  if (clock.currentDateYYYYMMDD) {
+    if (template.validFrom && clock.currentDateYYYYMMDD < template.validFrom) return false;
+    if (template.validUntil && clock.currentDateYYYYMMDD > template.validUntil) return false;
+  }
+
+  const days = template.daysOfWeek ?? [];
+  if (template.startTime && template.endTime && template.startTime > template.endTime) {
+    // Overnight event window (e.g. Fri 18:00 -> Sat 02:00)
+    const prevIsoDay = clock.isoDayOfWeek === 1 ? 7 : clock.isoDayOfWeek - 1;
+    const appliesToday = days.length === 0 || days.includes(clock.isoDayOfWeek);
+    const appliesYesterday = days.length === 0 || days.includes(prevIsoDay);
+    return (
+      (appliesToday && clock.currentTimeHHMM >= template.startTime) ||
+      (appliesYesterday && clock.currentTimeHHMM <= template.endTime)
+    );
+  }
+
+  if (days.length > 0 && !days.includes(clock.isoDayOfWeek)) return false;
+  return isWithinTimeWindow(clock.currentTimeHHMM, template.startTime, template.endTime);
+}
+
+/**
+ * Checks whether a combo template applies to a given product + presentation.
+ * When `template.presentationName` is set (e.g. "Vaso 330ml" or "Copa Evento"), matches by exact
+ * case-insensitive presentation name; otherwise falls back to `template.presentationGroup`.
+ */
+export function comboTemplateMatchesPresentation(
+  template: Pick<
+    ComboTemplate,
+    "scopeType" | "targetId" | "presentationGroup" | "presentationName"
+  >,
+  product: Pick<MenuProduct, "id" | "categoryId">,
+  presentation: Pick<ProductPresentation, "name" | "presentationGroup">,
+): boolean {
+  if (template.scopeType === "category" && template.targetId !== product.categoryId) return false;
+  if (template.scopeType === "product" && template.targetId !== product.id) return false;
+
+  const targetName = template.presentationName?.trim().toLowerCase();
+  if (targetName) {
+    return presentation.name.trim().toLowerCase() === targetName;
+  }
+  return template.presentationGroup === presentation.presentationGroup;
+}
+
 export function getMatchingComboTemplatesForPresentation(params: {
   product: MenuProduct;
   presentation: ProductPresentation;
@@ -212,10 +272,16 @@ export function getMatchingComboTemplatesForPresentation(params: {
 
   const offers: MatchedComboOffer[] = [];
   for (const tpl of comboTemplates) {
-    if (!tpl.isActive) continue;
-    if (tpl.presentationGroup !== presentation.presentationGroup) continue;
-    if (tpl.scopeType === "category" && tpl.targetId !== product.categoryId) continue;
-    if (tpl.scopeType === "product" && tpl.targetId !== product.id) continue;
+    if (
+      !isComboTemplateScheduledAt(tpl, {
+        isoDayOfWeek,
+        currentTimeHHMM,
+        currentDateYYYYMMDD,
+      })
+    ) {
+      continue;
+    }
+    if (!comboTemplateMatchesPresentation(tpl, product, presentation)) continue;
 
     let allyName: string | null = null;
     if (tpl.allyId) {
@@ -272,6 +338,125 @@ export function getMatchingComboTemplatesForPresentation(params: {
  *    Example: If an IPA keg has 1,800 ml left -> Jirafa 3L is OUT_OF_STOCK, while Pinta 500 ml still shows 3 left!
  * 2. Automatically hides/blocks third-party ally products & combos once the ally restaurant closes for the night.
  */
+export interface AutoUncorkStep {
+  sourceItemId: string;
+  sourceName: string;
+  unitsToOpen: number;
+  volumeAddedBase: number;
+  unitCost: number;
+}
+
+/**
+ * Returns ordered candidate sealed containers eligible to be uncorked into `openItem`:
+ * 1) Explicit `openItem.uncorkSourceItemId` first (if active & uncorkable)
+ * 2) Other active sealed siblings under the same `parentProductId`, largest container first (Litro -> Botella -> Media).
+ */
+export function getUncorkCandidateSources(
+  openItem: InventoryItem,
+  inventoryById: ReadonlyMap<string, InventoryItem>,
+): InventoryItem[] {
+  if (openItem.baseUnit !== "ml") return [];
+  const candidates: InventoryItem[] = [];
+  const seen = new Set<string>([openItem.id]);
+
+  if (openItem.uncorkSourceItemId) {
+    const preferred = inventoryById.get(openItem.uncorkSourceItemId);
+    if (
+      preferred &&
+      preferred.isActive &&
+      preferred.baseUnit === "unit" &&
+      (preferred.containerVolumeBase ?? 0) > 0
+    ) {
+      candidates.push(preferred);
+      seen.add(preferred.id);
+    }
+  }
+
+  if (openItem.parentProductId) {
+    const siblings: InventoryItem[] = [];
+    for (const item of inventoryById.values()) {
+      if (
+        !seen.has(item.id) &&
+        item.isActive &&
+        item.parentProductId === openItem.parentProductId &&
+        item.baseUnit === "unit" &&
+        (item.containerVolumeBase ?? 0) > 0
+      ) {
+        siblings.push(item);
+        seen.add(item.id);
+      }
+    }
+    siblings.sort((a, b) => (b.containerVolumeBase ?? 0) - (a.containerVolumeBase ?? 0));
+    candidates.push(...siblings);
+  }
+
+  return candidates;
+}
+
+/**
+ * Computes the exact sealed containers that must be auto-uncorked when an open bar pool (`ml`)
+ * does not have enough open liquid to fulfill `requiredBase`.
+ */
+export function resolveAutoUncorkPlan(
+  openItem: InventoryItem,
+  requiredBase: number,
+  inventoryById: ReadonlyMap<string, InventoryItem>,
+): AutoUncorkStep[] {
+  if (!openItem.autoUncork || openItem.baseUnit !== "ml") return [];
+  const currentOpen = Math.max(0, openItem.currentStockBase);
+  let deficit = Math.round((requiredBase - currentOpen) * 1000) / 1000;
+  if (deficit <= 0) return [];
+
+  const steps: AutoUncorkStep[] = [];
+  const candidates = getUncorkCandidateSources(openItem, inventoryById);
+
+  for (const src of candidates) {
+    if (deficit <= 0) break;
+    const availableUnits = Math.floor(Math.max(0, src.currentStockBase));
+    const vol = src.containerVolumeBase ?? 0;
+    if (availableUnits <= 0 || vol <= 0) continue;
+
+    const neededUnits = Math.ceil(deficit / vol);
+    const unitsToOpen = Math.min(availableUnits, neededUnits);
+    if (unitsToOpen <= 0) continue;
+
+    const volumeAddedBase = Math.round(unitsToOpen * vol * 1000) / 1000;
+    steps.push({
+      sourceItemId: src.id,
+      sourceName: src.containerLabel?.trim() || src.name,
+      unitsToOpen,
+      volumeAddedBase,
+      unitCost: src.avgUnitCostBase,
+    });
+    deficit = Math.round((deficit - volumeAddedBase) * 1000) / 1000;
+  }
+
+  return steps;
+}
+
+/**
+ * Returns effective available stock in base units for POS availability calculation.
+ * For open bar pools with `autoUncork = true`, includes liquid available in sealed source containers.
+ */
+export function getEffectiveStockBase(
+  item: InventoryItem,
+  inventoryById: ReadonlyMap<string, InventoryItem>,
+): number {
+  const base = Math.max(0, item.currentStockBase);
+  if (!item.autoUncork || item.baseUnit !== "ml") return base;
+
+  const candidates = getUncorkCandidateSources(item, inventoryById);
+  let extra = 0;
+  for (const src of candidates) {
+    const units = Math.floor(Math.max(0, src.currentStockBase));
+    const vol = src.containerVolumeBase ?? 0;
+    if (units > 0 && vol > 0) {
+      extra += units * vol;
+    }
+  }
+  return Math.round((base + extra) * 1000) / 1000;
+}
+
 export function evaluatePresentationAvailability(params: {
   product: MenuProduct;
   presentation: ProductPresentation;
@@ -382,7 +567,8 @@ export function evaluatePresentationAvailability(params: {
       break;
     }
 
-    const possible = Math.floor(Math.max(0, item.currentStockBase) / deduction.totalDeductionBase);
+    const effectiveStock = getEffectiveStockBase(item, inventoryById);
+    const possible = Math.floor(effectiveStock / deduction.totalDeductionBase);
     if (possible < limitingServings) {
       limitingServings = possible;
       limitingIngredientName = item.name;

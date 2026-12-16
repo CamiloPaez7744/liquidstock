@@ -173,6 +173,16 @@ export interface InventoryItem {
   avgUnitCostBase: number;
   defaultPourLossPercent: number;
   isKeg: boolean;
+  /** Optional link to the master POS product when using independent per-container sub-stocks (e.g. Media / Botella / Litro / Barra). */
+  parentProductId?: string | null;
+  /** Short container label displayed inside the grouped product stock card (e.g. "Media 375ml", "Botella 750ml", "Barra / Abierto"). */
+  containerLabel?: string | null;
+  /** Volume in ml (or base unit) inside 1 sealed container unit, enabling uncorking into an open bar pool. */
+  containerVolumeBase?: number | null;
+  /** Preferred sealed container inventoryItemId to auto-uncork when this open bar pool runs out. */
+  uncorkSourceItemId?: string | null;
+  /** When true on an open bar pool (ml), selling shots automatically opens a sealed container if open stock is insufficient. */
+  autoUncork?: boolean;
   isActive: boolean;
 }
 
@@ -220,6 +230,8 @@ export interface ComboTemplate {
   scopeType: "category" | "product";
   targetId: string;
   presentationGroup: PresentationGroup;
+  /** Optional exact presentation name match (case-insensitive, e.g. "Vaso 330ml", "Copa Evento"). Null = match by presentationGroup. */
+  presentationName?: string | null;
   /** Number of base drinks included in the combo (default 1, e.g. 2x Pinta + Salchipapa) */
   baseQuantity?: number;
   /** Whether the fixed companion is from a third-party ally, house stock, or both */
@@ -230,6 +242,18 @@ export interface ComboTemplate {
   allyPayoutAmount: number;
   /** Optional in-house fixed inventory items deducted alongside the chosen drink */
   fixedRecipes?: ComboFixedRecipeItem[];
+  /** Optional temporary/event tag (e.g. "Evento", "Festival", "Finde") */
+  eventTag?: string | null;
+  /** Optional start date "YYYY-MM-DD" in branch local time */
+  validFrom?: string | null;
+  /** Optional end date "YYYY-MM-DD" in branch local time */
+  validUntil?: string | null;
+  /** Optional ISO days of week: 1=Mon .. 7=Sun */
+  daysOfWeek?: number[] | null;
+  /** Optional daily start time "HH:MM" (supports overnight windows e.g. 18:00 -> 02:00) */
+  startTime?: string | null;
+  /** Optional daily end time "HH:MM" */
+  endTime?: string | null;
   isActive: boolean;
 }
 
@@ -300,6 +324,8 @@ export interface Customer {
   statusReason?: string | null;
 }
 
+export type PaymentFeeType = "none" | "percentage" | "fixed" | "percentage_plus_fixed";
+
 export interface PaymentMethod {
   id: string;
   branchId: string;
@@ -307,6 +333,9 @@ export interface PaymentMethod {
   code: string;
   countsAsPhysicalCash: boolean;
   isInternalVault?: boolean;
+  feeType?: PaymentFeeType;
+  feePercent?: number;
+  feeFixedAmount?: number;
   sortOrder: number;
   isActive: boolean;
 }
@@ -340,6 +369,8 @@ export interface PromotionRule {
     minQuantity?: number;
     /** Optional filter by presentation group(s) (e.g. ["pinta"] or ["jirafa"]) across a category, product, or whole order */
     presentationGroups?: PresentationGroup[];
+    /** Optional filter by exact presentation name(s) (case-insensitive, e.g. ["Vaso 330ml", "Copa Evento"]) */
+    presentationNames?: string[];
   };
   priority: number;
   isStackable: boolean;

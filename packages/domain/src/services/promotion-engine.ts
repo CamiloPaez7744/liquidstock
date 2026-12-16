@@ -8,6 +8,7 @@ export interface PricedLineInput {
   menuProductId: string;
   presentationId: string;
   presentationGroup?: PresentationGroup | null;
+  presentationName?: string | null;
   unitPrice: number;
   quantity: number;
 }
@@ -124,6 +125,14 @@ function ruleMatchesScope(rule: PromotionRule, line: PricedLineInput): boolean {
   }
 
   if (!scopeOk) return false;
+
+  // Optional exact presentation-name filter (e.g. ["Vaso 330ml", "Copa Evento"])
+  const allowedNames = rule.config?.presentationNames;
+  if (rule.scopeType !== "presentation" && Array.isArray(allowedNames) && allowedNames.length > 0) {
+    if (!line.presentationName) return false;
+    const normalized = line.presentationName.trim().toLowerCase();
+    return allowedNames.some((n) => n.trim().toLowerCase() === normalized);
+  }
 
   // Optional presentation-group filter (e.g. "all Pintas" or "only Jirafas" within Craft Beers category)
   const allowedGroups = rule.config?.presentationGroups;
@@ -259,6 +268,7 @@ export function getQuickPromoOffersForPresentation(params: {
   menuProductId: string;
   presentationId: string;
   presentationGroup?: PresentationGroup | null;
+  presentationName?: string | null;
   unitPrice: number;
   rules: readonly PromotionRule[];
   isoDayOfWeek: number;
@@ -270,6 +280,7 @@ export function getQuickPromoOffersForPresentation(params: {
     menuProductId,
     presentationId,
     presentationGroup,
+    presentationName,
     unitPrice,
     rules,
     isoDayOfWeek,
@@ -294,6 +305,7 @@ export function getQuickPromoOffersForPresentation(params: {
       menuProductId,
       presentationId,
       presentationGroup: presentationGroup ?? null,
+      presentationName: presentationName ?? null,
       unitPrice,
       quantity: bundleQty,
     };

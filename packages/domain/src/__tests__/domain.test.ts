@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   calculateCashShiftClosure,
+  calculatePaymentMethodFee,
   calculatePourDeduction,
+  comboTemplateMatchesPresentation,
   convertToBaseUnit,
   evaluateCreditRequest,
   evaluateLinePromotion,
@@ -9,10 +11,13 @@ import {
   evaluateSubAccountPromotion,
   explodePresentationSale,
   formatComboDisplayLabel,
+  formatPaymentMethodFeeLabel,
   generateUuidV7,
   getQuickPromoOffersForPresentation,
+  isComboTemplateScheduledAt,
   isPromotionEligibleAt,
   Money,
+  resolveAutoUncorkPlan,
   type Ally,
   type Customer,
   type InventoryItem,
@@ -727,6 +732,403 @@ describe("LiquiStock Domain Core", () => {
         "Pinta 500ml",
       ),
     ).toBe("2× Pinta 500ml + 3 Empanadas");
+  });
+
+  it("matches combo templates by exact presentationName (case-insensitive) and falls back to presentationGroup when null", () => {
+    const product = { id: "prod-ipa", categoryId: "cat-beer" };
+    const vasoNormal = { name: "Vaso 330ml", presentationGroup: "vaso" as const };
+    const copaFestival = { name: "Copa Festival 16oz", presentationGroup: "vaso" as const };
+
+    const exactTpl = {
+      scopeType: "category" as const,
+      targetId: "cat-beer",
+      presentationGroup: "vaso" as const,
+      presentationName: "copa festival 16oz",
+    };
+    expect(comboTemplateMatchesPresentation(exactTpl, product, copaFestival)).toBe(true);
+    expect(comboTemplateMatchesPresentation(exactTpl, product, vasoNormal)).toBe(false);
+
+    const legacyTpl = {
+      scopeType: "category" as const,
+      targetId: "cat-beer",
+      presentationGroup: "vaso" as const,
+      presentationName: null,
+    };
+    expect(comboTemplateMatchesPresentation(legacyTpl, product, vasoNormal)).toBe(true);
+    expect(comboTemplateMatchesPresentation(legacyTpl, product, copaFestival)).toBe(true);
+  });
+
+  it("evaluates temporary/event combo schedules including date ranges, daysOfWeek, and overnight hours", () => {
+    const festivalCombo = {
+      isActive: true,
+      validFrom: "2026-12-18",
+      validUntil: "2026-12-20",
+      daysOfWeek: [5, 6, 7],
+      startTime: "19:00",
+      endTime: "02:00",
+    };
+
+    // Before start date -> false
+    expect(
+      isComboTemplateScheduledAt(festivalCombo, {
+        isoDayOfWeek: 4,
+        currentTimeHHMM: "20:00",
+        currentDateYYYYMMDD: "2026-12-17",
+      }),
+    ).toBe(false);
+
+    // Friday 21:00 inside festival -> true
+    expect(
+      isComboTemplateScheduledAt(festivalCombo, {
+        isoDayOfWeek: 5,
+        currentTimeHHMM: "21:00",
+        currentDateYYYYMMDD: "2026-12-18",
+      }),
+    ).toBe(true);
+
+    // Saturday 01:30 overnight continuation from Friday -> true
+    expect(
+      isComboTemplateScheduledAt(festivalCombo, {
+        isoDayOfWeek: 6,
+        currentTimeHHMM: "01:30",
+        currentDateYYYYMMDD: "2026-12-19",
+      }),
+    ).toBe(true);
+
+    // Saturday 14:00 before 19:00 window -> false
+    expect(
+      isComboTemplateScheduledAt(festivalCombo, {
+        isoDayOfWeek: 6,
+        currentTimeHHMM: "14:00",
+        currentDateYYYYMMDD: "2026-12-19",
+      }),
+    ).toBe(false);
+
+    // After end date -> false
+    expect(
+      isComboTemplateScheduledAt(festivalCombo, {
+        isoDayOfWeek: 1,
+        currentTimeHHMM: "21:00",
+        currentDateYYYYMMDD: "2026-12-21",
+      }),
+    ).toBe(false);
+  });
+
+  it("filters promotions by exact created presentationNames (case-insensitive)", () => {
+    const rule: PromotionRule = {
+      id: "promo-copa-evento",
+      branchId: "b1",
+      name: "Promo Copa Festival -20%",
+      ruleType: "percentage_discount",
+      scopeType: "category",
+      applicationMode: "automatic",
+      targetId: "cat-beer",
+      config: { percent: 20, presentationNames: ["Copa Festival 16oz"] },
+      priority: 10,
+      isStackable: false,
+      isActive: true,
+    };
+
+    const match = evaluateLinePromotion({
+      line: {
+        categoryId: "cat-beer",
+        menuProductId: "prod-ipa",
+        presentationId: "pres-copa",
+        presentationGroup: "vaso",
+        presentationName: "Copa Festival 16oz",
+        unitPrice: 15000,
+        quantity: 1,
+      },
+      rules: [rule],
+      isoDayOfWeek: 5,
+      currentTimeHHMM: "20:00",
+    });
+    expect(match.discountAmount).toBe(3000);
+
+    const noMatch = evaluateLinePromotion({
+      line: {
+        categoryId: "cat-beer",
+        menuProductId: "prod-ipa",
+        presentationId: "pres-vaso",
+        presentationGroup: "vaso",
+        presentationName: "Vaso 330ml",
+        unitPrice: 12000,
+        quantity: 1,
+      },
+      rules: [rule],
+      isoDayOfWeek: 5,
+      currentTimeHHMM: "20:00",
+    });
+    expect(noMatch.discountAmount).toBe(0);
+  });
+
+  it("enforces independent per-container stock (Media/Botella/Litro) and hybrid auto-uncork for Shots", () => {
+    const product: MenuProduct = {
+      id: "prod-aguardiente",
+      branchId: "b1",
+      categoryId: "cat-licor",
+      name: "Aguardiente Antioqueño",
+      productKind: "standard",
+      isAvailable: true,
+      sortOrder: 1,
+    };
+
+    const invMedia: InventoryItem = {
+      id: "inv-media",
+      branchId: "b1",
+      name: "Aguardiente Antioqueño · Media 375ml",
+      baseUnit: "unit",
+      currentStockBase: 2,
+      minStockBase: 1,
+      avgUnitCostBase: 26000,
+      defaultPourLossPercent: 0,
+      isKeg: false,
+      parentProductId: product.id,
+      containerLabel: "Media 375ml",
+      containerVolumeBase: 375,
+      autoUncork: false,
+      isActive: true,
+    };
+    const invBotella: InventoryItem = {
+      id: "inv-botella",
+      branchId: "b1",
+      name: "Aguardiente Antioqueño · Botella 750ml",
+      baseUnit: "unit",
+      currentStockBase: 0,
+      minStockBase: 1,
+      avgUnitCostBase: 48000,
+      defaultPourLossPercent: 0,
+      isKeg: false,
+      parentProductId: product.id,
+      containerLabel: "Botella 750ml",
+      containerVolumeBase: 750,
+      autoUncork: false,
+      isActive: true,
+    };
+    const invOpenAuto: InventoryItem = {
+      id: "inv-barra",
+      branchId: "b1",
+      name: "Aguardiente Antioqueño · Barra / Abierto",
+      baseUnit: "ml",
+      currentStockBase: 0,
+      minStockBase: 150,
+      avgUnitCostBase: 64,
+      defaultPourLossPercent: 0,
+      isKeg: false,
+      parentProductId: product.id,
+      containerLabel: "Barra / Abierto",
+      uncorkSourceItemId: invBotella.id,
+      autoUncork: true,
+      isActive: true,
+    };
+
+    const invMap = new Map<string, InventoryItem>([
+      [invMedia.id, invMedia],
+      [invBotella.id, invBotella],
+      [invOpenAuto.id, invOpenAuto],
+    ]);
+    const alliesMap = new Map<string, Ally>();
+
+    const presMedia: ProductPresentation = {
+      id: "p-media",
+      branchId: "b1",
+      menuProductId: product.id,
+      name: "Media 375ml",
+      presentationGroup: "botella",
+      salePrice: 55000,
+      allyPayoutAmount: 0,
+      isAvailable: true,
+      sortOrder: 0,
+      recipes: [
+        {
+          id: "r1",
+          presentationId: "p-media",
+          inventoryItemId: invMedia.id,
+          displayUnit: "unit",
+          displayQuantity: 1,
+          quantityBase: 1,
+          pourLossPercent: 0,
+          fixedLossBase: 0,
+        },
+      ],
+    };
+    const presBotella: ProductPresentation = {
+      id: "p-botella",
+      branchId: "b1",
+      menuProductId: product.id,
+      name: "Botella 750ml",
+      presentationGroup: "botella",
+      salePrice: 105000,
+      allyPayoutAmount: 0,
+      isAvailable: true,
+      sortOrder: 1,
+      recipes: [
+        {
+          id: "r2",
+          presentationId: "p-botella",
+          inventoryItemId: invBotella.id,
+          displayUnit: "unit",
+          displayQuantity: 1,
+          quantityBase: 1,
+          pourLossPercent: 0,
+          fixedLossBase: 0,
+        },
+      ],
+    };
+    const presShot: ProductPresentation = {
+      id: "p-shot",
+      branchId: "b1",
+      menuProductId: product.id,
+      name: "Shot 1 oz",
+      presentationGroup: "shot",
+      salePrice: 8000,
+      allyPayoutAmount: 0,
+      isAvailable: true,
+      sortOrder: 2,
+      recipes: [
+        {
+          id: "r3",
+          presentationId: "p-shot",
+          inventoryItemId: invOpenAuto.id,
+          displayUnit: "ml",
+          displayQuantity: 30,
+          quantityBase: 30,
+          pourLossPercent: 0,
+          fixedLossBase: 0,
+        },
+      ],
+    };
+
+    // 2 Medias bought -> ONLY Media is available (2), Botella stays OUT_OF_STOCK!
+    const availMedia = evaluatePresentationAvailability({
+      product,
+      presentation: presMedia,
+      inventoryById: invMap,
+      alliesById: alliesMap,
+      isoDayOfWeek: 5,
+      currentTimeHHMM: "20:00",
+    });
+    expect(availMedia.available).toBe(true);
+    expect(availMedia.maxServings).toBe(2);
+
+    const availBotella = evaluatePresentationAvailability({
+      product,
+      presentation: presBotella,
+      inventoryById: invMap,
+      alliesById: alliesMap,
+      isoDayOfWeek: 5,
+      currentTimeHHMM: "20:00",
+    });
+    expect(availBotella.available).toBe(false);
+    expect(availBotella.reason).toBe("OUT_OF_STOCK");
+
+    // Shot with autoUncork=true falls back to sibling Media (2 * 375ml = 750ml = 25 shots of 30ml!)
+    const availShotAuto = evaluatePresentationAvailability({
+      product,
+      presentation: presShot,
+      inventoryById: invMap,
+      alliesById: alliesMap,
+      isoDayOfWeek: 5,
+      currentTimeHHMM: "20:00",
+    });
+    expect(availShotAuto.available).toBe(true);
+    expect(availShotAuto.maxServings).toBe(25);
+
+    const plan = resolveAutoUncorkPlan(invOpenAuto, 30, invMap);
+    expect(plan).toHaveLength(1);
+    expect(plan[0]?.sourceItemId).toBe(invMedia.id);
+    expect(plan[0]?.unitsToOpen).toBe(1);
+    expect(plan[0]?.volumeAddedBase).toBe(375);
+
+    // When autoUncork=false (manual uncork only) and open pool is 0ml -> Shot is OUT_OF_STOCK!
+    const invMapManual = new Map(invMap);
+    invMapManual.set(invOpenAuto.id, { ...invOpenAuto, autoUncork: false });
+    const availShotManual = evaluatePresentationAvailability({
+      product,
+      presentation: presShot,
+      inventoryById: invMapManual,
+      alliesById: alliesMap,
+      isoDayOfWeek: 5,
+      currentTimeHHMM: "20:00",
+    });
+    expect(availShotManual.available).toBe(false);
+    expect(availShotManual.reason).toBe("OUT_OF_STOCK");
+  });
+
+  it("calculates payment method commissions (percentage, fixed, percentage_plus_fixed, none) and shift fee totals", () => {
+    const noneCalc = calculatePaymentMethodFee(100000, {
+      feeType: "none",
+      feePercent: 3,
+      feeFixedAmount: 1000,
+    });
+    expect(noneCalc.feeAmount).toBe(0);
+    expect(noneCalc.totalCharged).toBe(100000);
+    expect(formatPaymentMethodFeeLabel({ feeType: "none", feePercent: 3, feeFixedAmount: 1000 })).toBeNull();
+
+    const pctCalc = calculatePaymentMethodFee(50000, {
+      feeType: "percentage",
+      feePercent: 3.5,
+      feeFixedAmount: 0,
+    });
+    expect(pctCalc.feeAmount).toBe(1750);
+    expect(pctCalc.totalCharged).toBe(51750);
+    expect(formatPaymentMethodFeeLabel({ feeType: "percentage", feePercent: 3.5, feeFixedAmount: 0 })).toBe("+3.5%");
+
+    const fixedCalc = calculatePaymentMethodFee(25000, {
+      feeType: "fixed",
+      feePercent: 0,
+      feeFixedAmount: 1500,
+    });
+    expect(fixedCalc.feeAmount).toBe(1500);
+    expect(fixedCalc.totalCharged).toBe(26500);
+    expect(formatPaymentMethodFeeLabel({ feeType: "fixed", feePercent: 0, feeFixedAmount: 1500 })).toBe("+$1.500");
+
+    const comboCalc = calculatePaymentMethodFee(100000, {
+      feeType: "percentage_plus_fixed",
+      feePercent: 2.99,
+      feeFixedAmount: 900,
+    });
+    expect(comboCalc.feeAmount).toBe(3890);
+    expect(comboCalc.totalCharged).toBe(103890);
+    expect(
+      formatPaymentMethodFeeLabel({
+        feeType: "percentage_plus_fixed",
+        feePercent: 2.99,
+        feeFixedAmount: 900,
+      }),
+    ).toBe("+2.99% +$900");
+
+    // $0 base amount never charges a fixed fee
+    const zeroCalc = calculatePaymentMethodFee(0, {
+      feeType: "percentage_plus_fixed",
+      feePercent: 3,
+      feeFixedAmount: 1500,
+    });
+    expect(zeroCalc.feeAmount).toBe(0);
+    expect(zeroCalc.totalCharged).toBe(0);
+
+    // Shift closure tracks payment fees separately from net sales while reporting voucher total
+    const closure = calculateCashShiftClosure({
+      openingFloat: 100000,
+      grossSales: 100000,
+      discounts: 0,
+      creditIssued: 0,
+      allyPayablesByAlly: [],
+      payments: [
+        {
+          paymentMethodId: "pm-bold",
+          paymentMethodName: "Datáfono Bold",
+          countsAsPhysicalCash: false,
+          purpose: "sale_payment",
+          amount: 100000,
+          feeAmount: 3890,
+        },
+      ],
+    });
+    expect(closure.totalCollectedOverall).toBe(100000);
+    expect(closure.totalPaymentFees).toBe(3890);
+    expect(closure.paymentBreakdown[0]?.feeCollected).toBe(3890);
+    expect(closure.paymentBreakdown[0]?.totalChargedWithFees).toBe(103890);
   });
 });
 
