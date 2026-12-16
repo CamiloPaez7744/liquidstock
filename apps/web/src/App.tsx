@@ -8,7 +8,6 @@ import {
   LogOut,
   Receipt,
   Settings2,
-  Users,
   UtensilsCrossed,
   Wallet,
   Wifi,
@@ -36,16 +35,15 @@ import { CashShiftView } from "./features/cash-shift/CashShiftView.js";
 import { FinanceLedgerView } from "./features/finance/FinanceLedgerView.js";
 import { InventoryView } from "./features/inventory/InventoryView.js";
 import { KpisView } from "./features/kpis/KpisView.js";
-import { BarConfigView } from "./features/settings/BarConfigView.js";
+import { BarConfigView, type ConfigTab } from "./features/settings/BarConfigView.js";
 import { MyStaffAccountModal } from "./features/staff-accounts/MyStaffAccountModal.js";
 import { SuperAdminDashboard } from "./features/superadmin/SuperAdminDashboard.js";
 import { TablesPosView } from "./features/tables-pos/TablesPosView.js";
-import { UsersBranchesView } from "./features/users/UsersBranchesView.js";
 import { FeedbackProvider } from "./shared/components/FeedbackProvider.js";
 import { formatCOP } from "./shared/lib/format.js";
 import { haptics } from "./shared/lib/haptics.js";
 
-type PosSection = AppModuleId;
+type PosSection = Exclude<AppModuleId, "users">;
 
 const NAV_ITEMS: Array<{
   id: PosSection;
@@ -58,8 +56,7 @@ const NAV_ITEMS: Array<{
   { id: "cash", label: "Caja & Turno", shortLabel: "Caja", icon: Receipt },
   { id: "finance", label: "Ingresos y Egresos", shortLabel: "Finanzas", icon: BookOpen },
   { id: "kpis", label: "KPIs", shortLabel: "KPIs", icon: BarChart3 },
-  { id: "settings", label: "Config Bar", shortLabel: "Config", icon: Settings2 },
-  { id: "users", label: "Mi Bar & Equipo", shortLabel: "Mi Bar", icon: Users },
+  { id: "settings", label: "Configuración", shortLabel: "Config", icon: Settings2 },
 ];
 
 function AuthenticatedPosShell({
@@ -73,6 +70,7 @@ function AuthenticatedPosShell({
 }) {
   const [section, setSection] = useState<PosSection>("pos");
   const [financeInitialTab, setFinanceInitialTab] = useState<"ledger" | "staff">("ledger");
+  const [configInitialTab, setConfigInitialTab] = useState<ConfigTab>("bar_rules");
   const [showMyAccount, setShowMyAccount] = useState(false);
   const [myStaffBalance, setMyStaffBalance] = useState(0);
   const [organizations, setOrganizations] = useState<OrganizationProfile[]>([]);
@@ -150,13 +148,23 @@ function AuthenticatedPosShell({
     setSection("finance");
   }, []);
 
+  const handleOpenCustomersConfig = useCallback(() => {
+    setConfigInitialTab("customers");
+    setSection("settings");
+  }, []);
+
   const branchRolePermissions = resolveBranchRolePermissions(store.branch?.rolePermissions);
   const myPermissions = branchRolePermissions[activeRole];
-  const visibleNav = NAV_ITEMS.filter((item) => hasModuleAccess(myPermissions, item.id, "view"));
+  const canViewModule = (mod: AppModuleId) => hasModuleAccess(myPermissions, mod, "view");
+  const canEditModule = (mod: AppModuleId) => hasModuleAccess(myPermissions, mod, "edit");
+  const visibleNav = NAV_ITEMS.filter((item) =>
+    item.id === "settings"
+      ? canViewModule("settings") || canViewModule("users")
+      : canViewModule(item.id),
+  );
   const currentSection = visibleNav.some((n) => n.id === section)
     ? section
     : (visibleNav[0]?.id ?? "pos");
-  const canEditModule = (mod: AppModuleId) => hasModuleAccess(myPermissions, mod, "edit");
 
   const handleSwitchBranch = (nextBranchId: string) => {
     const updated: StoredAuthSession = { ...session, activeBranchId: nextBranchId };
@@ -328,6 +336,8 @@ function AuthenticatedPosShell({
               branchId={activeBranchId}
               isAdmin={canEditModule("inventory")}
               isBranchAdmin={isAdmin}
+              canViewPromosAndAllies={isAdmin || canViewModule("settings")}
+              canEditPromosAndAllies={isAdmin || canEditModule("settings")}
             />
           ) : currentSection === "cash" ? (
             <CashShiftView
@@ -338,6 +348,9 @@ function AuthenticatedPosShell({
               isAdmin={isAdmin}
               onOpenMyAccount={() => setShowMyAccount(true)}
               onOpenTeamPayroll={isAdmin ? handleOpenTeamPayroll : undefined}
+              onOpenCustomers={
+                isAdmin || canViewModule("settings") ? handleOpenCustomersConfig : undefined
+              }
             />
           ) : currentSection === "finance" ? (
             <FinanceLedgerView
@@ -351,24 +364,22 @@ function AuthenticatedPosShell({
             />
           ) : currentSection === "kpis" ? (
             <KpisView store={store} branchId={activeBranchId} />
-          ) : currentSection === "settings" ? (
+          ) : (
             <BarConfigView
               store={store}
               branchId={activeBranchId}
               canEdit={canEditModule("settings")}
+              canViewSettings={canViewModule("settings")}
+              canViewUsers={canViewModule("users")}
+              canEditUsers={canEditModule("users")}
               isAdmin={isAdmin}
-              onGoToPos={() => setSection("pos")}
-            />
-          ) : (
-            <UsersBranchesView
-              store={store}
-              branchId={activeBranchId}
               memberships={session.user.memberships}
               organizations={organizations}
               currentUserId={session.user.userId}
-              canEdit={canEditModule("users")}
-              isAdmin={isAdmin}
               onProfileOrBranchesChanged={refreshProfile}
+              initialTab={configInitialTab}
+              onTabChange={setConfigInitialTab}
+              onGoToPos={() => setSection("pos")}
             />
           )}
         </div>

@@ -10,6 +10,7 @@ import {
   formatComboDisplayLabel,
   generateUuidV7,
   isPromotionEligibleAt,
+  resolveAutoUncorkPlan,
   type Ally,
   type Branch,
   type ComboTemplate,
@@ -560,6 +561,7 @@ export function useLiquiStock(branchId: string, authenticatedUserId: string) {
                 menuProductId: product.id,
                 presentationId: presentation.id,
                 presentationGroup: presentation.presentationGroup,
+                presentationName: presentation.name,
                 unitPrice,
                 quantity,
               },
@@ -652,6 +654,7 @@ export function useLiquiStock(branchId: string, authenticatedUserId: string) {
                 menuProductId: i.menuProductId!,
                 presentationId: i.presentationId!,
                 presentationGroup: i.presentationGroupSnap,
+                presentationName: i.presentationNameSnap,
                 unitPrice: i.unitPriceSnap,
                 quantity: i.quantity,
               }));
@@ -671,14 +674,29 @@ export function useLiquiStock(branchId: string, authenticatedUserId: string) {
             }
           }
 
-          // Optimistically deduct local inventory immediately so keg stock & out-of-stock syncs in <16ms!
+          // Optimistically deduct local inventory immediately (including auto-uncork!) so stock syncs in <16ms!
+          const allLocalInv = await localDb.inventoryItems.toArray();
+          const localInvMap = new Map(allLocalInv.map((i) => [i.id, { ...i }]));
           for (const d of explosion.deductions) {
-            const inv = await localDb.inventoryItems.get(d.inventoryItemId);
-            if (inv) {
-              await localDb.inventoryItems.update(inv.id, {
-                currentStockBase: Math.round((inv.currentStockBase - d.totalDeductionBase) * 1000) / 1000,
-              });
+            const inv = localInvMap.get(d.inventoryItemId);
+            if (!inv) continue;
+            if (inv.autoUncork && inv.baseUnit === "ml" && inv.currentStockBase < d.totalDeductionBase) {
+              const plan = resolveAutoUncorkPlan(inv, d.totalDeductionBase, localInvMap);
+              for (const step of plan) {
+                const src = localInvMap.get(step.sourceItemId);
+                if (!src) continue;
+                src.currentStockBase = Math.round((src.currentStockBase - step.unitsToOpen) * 1000) / 1000;
+                inv.currentStockBase = Math.round((inv.currentStockBase + step.volumeAddedBase) * 1000) / 1000;
+                await localDb.inventoryItems.update(src.id, {
+                  currentStockBase: src.currentStockBase,
+                });
+              }
             }
+            inv.currentStockBase =
+              Math.round((inv.currentStockBase - d.totalDeductionBase) * 1000) / 1000;
+            await localDb.inventoryItems.update(inv.id, {
+              currentStockBase: inv.currentStockBase,
+            });
           }
 
           await recalcLocalSubAccount(subAccountId);
@@ -923,6 +941,7 @@ export function useLiquiStock(branchId: string, authenticatedUserId: string) {
               menuProductId: i.menuProductId!,
               presentationId: i.presentationId!,
               presentationGroup: i.presentationGroupSnap,
+              presentationName: i.presentationNameSnap,
               unitPrice: i.unitPriceSnap,
               quantity: i.quantity,
             })),

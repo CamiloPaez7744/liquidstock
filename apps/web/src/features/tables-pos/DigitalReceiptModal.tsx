@@ -24,6 +24,8 @@ export interface DigitalReceiptData {
   subtotal: number;
   discount: number;
   total: number;
+  paymentFeeAmount?: number;
+  paymentMethodName?: string;
   paymentSummary: string;
   customerName?: string | null;
   creditAmount?: number;
@@ -61,7 +63,15 @@ export function DigitalReceiptModal({
       "------------------------",
     );
     if (receipt.discount > 0) lines.push(`Descuento promos/cortesías: -${formatCOP(receipt.discount)}`);
-    lines.push(`*TOTAL: ${formatCOP(receipt.total)}*`);
+    if (receipt.paymentFeeAmount && receipt.paymentFeeAmount > 0) {
+      lines.push(`Total consumo: ${formatCOP(receipt.total)}`);
+      lines.push(
+        `Comisión ${receipt.paymentMethodName ?? "medio de pago"}: +${formatCOP(receipt.paymentFeeAmount)}`,
+      );
+      lines.push(`*TOTAL COBRADO: ${formatCOP(receipt.total + receipt.paymentFeeAmount)}*`);
+    } else {
+      lines.push(`*TOTAL: ${formatCOP(receipt.total)}*`);
+    }
     lines.push(`Estado: ${receipt.paymentSummary}`);
     if (receipt.customerName) lines.push(`Cliente: ${receipt.customerName}`);
     if (branding?.instagram) lines.push(`Síguenos: ${branding.instagram}`);
@@ -160,10 +170,29 @@ export function DigitalReceiptModal({
                 <span>-{formatCOP(receipt.discount)}</span>
               </div>
             )}
-            <div className="flex justify-between border-t border-white/10 pt-2 text-lg font-bold text-foreground">
-              <span>Total</span>
-              <span className="text-primary">{formatCOP(receipt.total)}</span>
-            </div>
+            {receipt.paymentFeeAmount && receipt.paymentFeeAmount > 0 ? (
+              <>
+                <div className="flex justify-between text-muted-foreground">
+                  <span>Total consumo</span>
+                  <span>{formatCOP(receipt.total)}</span>
+                </div>
+                <div className="flex justify-between text-warning">
+                  <span>Comisión {receipt.paymentMethodName ?? "medio de pago"}</span>
+                  <span>+{formatCOP(receipt.paymentFeeAmount)}</span>
+                </div>
+                <div className="flex justify-between border-t border-white/10 pt-2 text-lg font-bold text-foreground">
+                  <span>Total cobrado</span>
+                  <span className="text-primary">
+                    {formatCOP(receipt.total + receipt.paymentFeeAmount)}
+                  </span>
+                </div>
+              </>
+            ) : (
+              <div className="flex justify-between border-t border-white/10 pt-2 text-lg font-bold text-foreground">
+                <span>Total</span>
+                <span className="text-primary">{formatCOP(receipt.total)}</span>
+              </div>
+            )}
             <p className="pt-1 text-xs font-medium text-success">{receipt.paymentSummary}</p>
             {receipt.customerName && (
               <p className="text-xs text-warning">

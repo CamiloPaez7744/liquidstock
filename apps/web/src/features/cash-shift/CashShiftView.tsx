@@ -19,7 +19,11 @@ import {
   Vault,
   Wallet,
 } from "lucide-react";
-import type { CashShiftClosureReport } from "@liquistock/domain";
+import {
+  calculatePaymentMethodFee,
+  formatPaymentMethodFeeLabel,
+  type CashShiftClosureReport,
+} from "@liquistock/domain";
 import { apiFetch } from "../../infrastructure/api/api-client.js";
 import type { useLiquiStock } from "../../infrastructure/sync/useLiquiStock.js";
 import { useFeedback } from "../../shared/components/FeedbackProvider.js";
@@ -62,6 +66,26 @@ interface ShiftQuickMovement {
   userName: string;
 }
 
+interface ShiftMethodAuditRow {
+  paymentMethodId: string;
+  name: string;
+  countsAsPhysicalCash: boolean;
+  isInternalVault: boolean;
+  expected: number;
+  declared: number;
+  discrepancy: number;
+  syncedToLedger: boolean;
+}
+
+interface ExpectedAccountBalanceRow {
+  id: string;
+  name: string;
+  code: string;
+  countsAsPhysicalCash: boolean;
+  isInternalVault: boolean;
+  currentBalance: number;
+}
+
 interface CurrentShiftResponse {
   activeShift: {
     shiftId: string;
@@ -71,6 +95,8 @@ interface CurrentShiftResponse {
     isExpired24h: boolean;
     expectedOpeningFloat: number;
     openingDiscrepancy: number;
+    openingByMethod?: Record<string, ShiftMethodAuditRow>;
+    openingDiscrepancyAlert?: boolean;
     openTablesCount: number;
     openTablesPendingAmount: number;
     emptyOpenAccountsCount: number;
@@ -79,6 +105,8 @@ interface CurrentShiftResponse {
     report: CashShiftClosureReport;
   } | null;
   lastClosedCashLeft: number;
+  expectedAccountBalances?: ExpectedAccountBalanceRow[];
+  hadPreviousShifts?: boolean;
   vaultAccount: { id: string; name: string } | null;
 }
 
@@ -138,6 +166,10 @@ interface ClosedShiftRow {
   openingFloat: number;
   expectedOpeningFloat: number;
   openingDiscrepancy: number;
+  openingByMethod?: Record<string, ShiftMethodAuditRow>;
+  openingDiscrepancyAlert?: boolean;
+  closingByMethod?: Record<string, ShiftMethodAuditRow>;
+  closingDiscrepancyAlert?: boolean;
   transferToVaultAmount: number;
   closingCashLeft: number | null;
   totalNetSales: number;
@@ -159,6 +191,7 @@ export function CashShiftView({
   isAdmin = false,
   onOpenMyAccount,
   onOpenTeamPayroll,
+  onOpenCustomers,
 }: {
   store: StoreType;
   branchId: string;
@@ -167,18 +200,23 @@ export function CashShiftView({
   isAdmin?: boolean;
   onOpenMyAccount?: () => void;
   onOpenTeamPayroll?: () => void;
+  onOpenCustomers?: () => void;
 }) {
   const { toast } = useFeedback();
   const [tab, setTab] = useState<CashTab>("shift");
   const [shiftState, setShiftState] = useState<CurrentShiftResponse | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Apertura de caja
+  // Apertura de caja (efectivo + medios digitales + bodega)
   const [openFloatInput, setOpenFloatInput] = useState("");
+  const [openByMethod, setOpenByMethod] = useState<Record<string, string>>({});
+  const [syncOpenDiffs, setSyncOpenDiffs] = useState(true);
   const [openNotes, setOpenNotes] = useState("");
 
-  // Cierre de caja minimalista + Bodega
+  // Cierre de caja (efectivo + medios digitales + bodega)
   const [declaredCash, setDeclaredCash] = useState("");
+  const [closeByMethod, setCloseByMethod] = useState<Record<string, string>>({});
+  const [syncCloseDiffs, setSyncCloseDiffs] = useState(true);
   const [transferToVault, setTransferToVault] = useState("0");
   const [openNextShift, setOpenNextShift] = useState(false);
   const [closeNotes, setCloseNotes] = useState("");
@@ -187,6 +225,11 @@ export function CashShiftView({
     transferToVaultAmount: number;
     closingCashLeft: number;
     cleanedEmptyTablesCount: number;
+    syncedAdjustments?: Array<{
+      paymentMethodName: string;
+      direction: "in" | "out";
+      amount: number;
+    }>;
   } | null>(null);
 
   // Registro rápido de gasto / ingreso adicional del turno
@@ -244,10 +287,32 @@ export function CashShiftView({
         setDeclaredCash((prev) =>
           prev === "" ? String(Math.round(res.activeShift!.report.expectedPhysicalCash)) : prev,
         );
+        if (res.expectedAccountBalances) {
+          setCloseByMethod((prev) => {
+            const next = { ...prev };
+            for (const acc of res.expectedAccountBalances!) {
+              if (!acc.countsAsPhysicalCash && next[acc.id] === undefined) {
+                next[acc.id] = String(Math.round(acc.currentBalance));
+              }
+            }
+            return next;
+          });
+        }
       } else {
         setOpenFloatInput((prev) =>
           prev === "" ? String(Math.round(res.lastClosedCashLeft ?? 0)) : prev,
         );
+        if (res.expectedAccountBalances) {
+          setOpenByMethod((prev) => {
+            const next = { ...prev };
+            for (const acc of res.expectedAccountBalances!) {
+              if (!acc.countsAsPhysicalCash && next[acc.id] === undefined) {
+                next[acc.id] = String(Math.round(acc.currentBalance));
+              }
+            }
+            return next;
+          });
+        }
       }
     } catch {
       // Offline
@@ -293,8 +358,32 @@ export function CashShiftView({
 
   const activeShift = shiftState?.activeShift ?? null;
   const expectedCarryover = shiftState?.lastClosedCashLeft ?? 0;
+  const expectedAccounts = shiftState?.expectedAccountBalances ?? [];
+  const primaryCashAccount = expectedAccounts.find((a) => a.countsAsPhysicalCash) ?? null;
+  const nonCashAccounts = expectedAccounts.filter((a) => !a.countsAsPhysicalCash);
   const openFloatNum = Number(openFloatInput) || 0;
   const previewOpenDiff = Math.round((openFloatNum - expectedCarryover) * 100) / 100;
+
+  const openMethodDiffs = nonCashAccounts.map((acc) => {
+    const raw = openByMethod[acc.id];
+    const declared = raw !== undefined && raw !== "" ? Math.max(0, Number(raw) || 0) : acc.currentBalance;
+    const diff = Math.round((declared - acc.currentBalance) * 100) / 100;
+    return { acc, expected: acc.currentBalance, declared, diff };
+  });
+  const openDiscrepancyItems = [
+    ...(Math.abs(previewOpenDiff) >= 1 && (shiftState?.hadPreviousShifts ?? false)
+      ? [
+          {
+            id: primaryCashAccount?.id ?? "cash",
+            name: primaryCashAccount?.name ?? "Efectivo",
+            diff: previewOpenDiff,
+          },
+        ]
+      : []),
+    ...openMethodDiffs
+      .filter((m) => Math.abs(m.diff) >= 1)
+      .map((m) => ({ id: m.acc.id, name: m.acc.name, diff: m.diff })),
+  ];
 
   const declaredCashNum = Number(declaredCash) || 0;
   const transferVaultNum = Math.min(declaredCashNum, Math.max(0, Number(transferToVault) || 0));
@@ -302,32 +391,73 @@ export function CashShiftView({
   const closeDiff = activeShift
     ? Math.round((declaredCashNum - activeShift.report.expectedPhysicalCash) * 100) / 100
     : 0;
+  const closeMethodDiffs = nonCashAccounts.map((acc) => {
+    const raw = closeByMethod[acc.id];
+    const declared = raw !== undefined && raw !== "" ? Math.max(0, Number(raw) || 0) : acc.currentBalance;
+    const diff = Math.round((declared - acc.currentBalance) * 100) / 100;
+    return { acc, expected: acc.currentBalance, declared, diff };
+  });
+  const closeDiscrepancyItems = [
+    ...(Math.abs(closeDiff) >= 1
+      ? [
+          {
+            id: primaryCashAccount?.id ?? "cash",
+            name: primaryCashAccount?.name ?? "Efectivo",
+            diff: closeDiff,
+          },
+        ]
+      : []),
+    ...closeMethodDiffs
+      .filter((m) => Math.abs(m.diff) >= 1)
+      .map((m) => ({ id: m.acc.id, name: m.acc.name, diff: m.diff })),
+  ];
 
   const handleOpenShift = async () => {
     if (!canEdit || busy) return;
     setBusy(true);
     try {
-      const res = await apiFetch<{ id: string; openingDiscrepancy: number }>(
-        `/api/v1/branches/${branchId}/shifts/open`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            openingFloat: Math.max(0, openFloatNum),
-            notes: openNotes.trim() || undefined,
-          }),
-        },
-      );
+      const declaredByMethodPayload: Record<string, number> = {};
+      if (primaryCashAccount) {
+        declaredByMethodPayload[primaryCashAccount.id] = Math.max(0, openFloatNum);
+      }
+      for (const m of openMethodDiffs) {
+        declaredByMethodPayload[m.acc.id] = m.declared;
+      }
+
+      const res = await apiFetch<{
+        id: string;
+        openingDiscrepancy: number;
+        openingDiscrepancyAlert?: boolean;
+        syncedAdjustments?: Array<{
+          paymentMethodName: string;
+          direction: "in" | "out";
+          amount: number;
+        }>;
+      }>(`/api/v1/branches/${branchId}/shifts/open`, {
+        method: "POST",
+        body: JSON.stringify({
+          openingFloat: Math.max(0, openFloatNum),
+          declaredByMethod: declaredByMethodPayload,
+          syncDiscrepanciesToLedger: syncOpenDiffs,
+          notes: openNotes.trim() || undefined,
+        }),
+      });
       haptics.success();
       setOpenNotes("");
+      setOpenByMethod({});
       setDeclaredCash("");
+      setCloseByMethod({});
       setTransferToVault("0");
       setClosedBanner(null);
       await Promise.all([loadShift(), store.refresh()]);
+      const syncedCount = res.syncedAdjustments?.length ?? 0;
       notify(
         "ok",
-        Math.abs(res.openingDiscrepancy) > 0.5
-          ? `Caja abierta con diferencia de apertura de ${formatCOP(res.openingDiscrepancy)}`
-          : "Caja abierta correctamente · Ya puedes vender en el POS.",
+        syncedCount > 0
+          ? `Caja abierta · ${syncedCount} ajuste(s) sincronizados en Ingresos y Egresos.`
+          : res.openingDiscrepancyAlert
+            ? "Caja abierta con alertas de diferencia registradas en auditoría."
+            : "Caja abierta correctamente · Todos los medios cuadrados.",
       );
     } catch (err) {
       haptics.blocked();
@@ -341,15 +471,30 @@ export function CashShiftView({
     if (!canEdit || !activeShift || busy) return;
     setBusy(true);
     try {
+      const declaredByMethodPayload: Record<string, number> = {};
+      if (primaryCashAccount) {
+        declaredByMethodPayload[primaryCashAccount.id] = Math.max(0, declaredCashNum);
+      }
+      for (const m of closeMethodDiffs) {
+        declaredByMethodPayload[m.acc.id] = m.declared;
+      }
+
       const res = await apiFetch<{
         report: CashShiftClosureReport;
         transferToVaultAmount: number;
         closingCashLeft: number;
         cleanedEmptyTablesCount: number;
+        syncedAdjustments?: Array<{
+          paymentMethodName: string;
+          direction: "in" | "out";
+          amount: number;
+        }>;
       }>(`/api/v1/branches/${branchId}/shifts/close`, {
         method: "POST",
         body: JSON.stringify({
           declaredPhysicalCash: Math.max(0, declaredCashNum),
+          declaredByMethod: declaredByMethodPayload,
+          syncDiscrepanciesToLedger: syncCloseDiffs,
           transferToVaultAmount: transferVaultNum,
           notes: closeNotes.trim() || undefined,
           ...(openNextShift ? { openNextShiftFloat: cashLeftAfterClose } : {}),
@@ -359,14 +504,19 @@ export function CashShiftView({
       setClosedBanner(res);
       setCloseNotes("");
       setDeclaredCash("");
+      setCloseByMethod({});
+      setOpenByMethod({});
       setTransferToVault("0");
       setOpenFloatInput(String(Math.round(res.closingCashLeft)));
       await Promise.all([loadShift(), loadHistory(), store.refresh()]);
+      const syncedCount = res.syncedAdjustments?.length ?? 0;
       notify(
         "ok",
-        res.transferToVaultAmount > 0
-          ? `Turno cerrado · ${formatCOP(res.transferToVaultAmount)} trasladado a Bodega`
-          : "Turno cerrado correctamente.",
+        syncedCount > 0
+          ? `Turno cerrado · ${syncedCount} diferencia(s) registradas en Ingresos y Egresos.`
+          : res.transferToVaultAmount > 0
+            ? `Turno cerrado · ${formatCOP(res.transferToVaultAmount)} trasladado a Bodega`
+            : "Turno cerrado correctamente.",
       );
     } catch (err) {
       haptics.blocked();
@@ -631,14 +781,17 @@ export function CashShiftView({
                   {closedBanner.cleanedEmptyTablesCount > 0
                     ? ` · ${closedBanner.cleanedEmptyTablesCount} mesa(s) en $0 limpiadas`
                     : ""}
+                  {closedBanner.syncedAdjustments && closedBanner.syncedAdjustments.length > 0
+                    ? ` · ${closedBanner.syncedAdjustments.length} ajuste(s) registrados en Ingresos y Egresos`
+                    : ""}
                 </p>
               </div>
             </div>
           )}
 
           {!activeShift ? (
-            /* ESTADO 1: CAJA CERRADA -> APERTURA OBLIGATORIA */
-            <div className="solid-card mx-auto max-w-xl space-y-4 rounded-3xl border-primary/35 p-6">
+            /* ESTADO 1: CAJA CERRADA -> APERTURA CON VALIDACIÓN DE EFECTIVO Y MEDIOS DIGITALES */
+            <div className="solid-card mx-auto max-w-2xl space-y-4 rounded-3xl border-primary/35 p-6">
               <div className="flex items-center gap-3">
                 <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/15 text-primary">
                   <Unlock className="h-6 w-6" />
@@ -646,47 +799,148 @@ export function CashShiftView({
                 <div>
                   <h2 className="font-display text-lg font-bold">Apertura de Caja</h2>
                   <p className="text-xs text-muted-foreground">
-                    Cuenta el efectivo inicial en caja para habilitar ventas en el POS.
+                    Valida el saldo real en efectivo y en cada medio digital antes de iniciar ventas.
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center justify-between rounded-2xl bg-background/70 px-4 py-3 text-xs">
-                <span className="text-muted-foreground">Efectivo dejado en el cierre anterior:</span>
-                <strong className="font-display text-base tabular-nums text-primary">
-                  {formatCOP(expectedCarryover)}
-                </strong>
-              </div>
-
-              <div className="space-y-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-muted-foreground">
-                    Efectivo contado al abrir caja (Base inicial COP) *
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    disabled={!canEdit}
-                    value={openFloatInput}
-                    onChange={(e) => setOpenFloatInput(e.target.value)}
-                    className="w-full rounded-xl border border-white/15 bg-background px-4 py-3 text-lg font-bold tabular-nums text-foreground focus:border-primary focus:outline-none"
-                  />
+              <div className="space-y-2.5">
+                {/* Efectivo físico */}
+                <div className="rounded-2xl border border-white/10 bg-background/70 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="flex items-center gap-1.5 text-xs font-bold text-foreground">
+                        <Banknote className="h-4 w-4 text-success" />
+                        {primaryCashAccount?.name ?? "Efectivo físico"} (Base inicial)
+                      </p>
+                      <p className="text-[11px] tabular-nums text-muted-foreground">
+                        Esperado (cierre anterior):{" "}
+                        <strong className="text-primary">{formatCOP(expectedCarryover)}</strong>
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={0}
+                        disabled={!canEdit}
+                        value={openFloatInput}
+                        onChange={(e) => setOpenFloatInput(e.target.value)}
+                        className="w-36 rounded-xl border border-white/15 bg-card px-3 py-2 text-right text-sm font-bold tabular-nums text-foreground focus:border-primary focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  {(shiftState?.hadPreviousShifts ?? false) && (
+                    <p
+                      className={`mt-1.5 text-[11px] font-bold tabular-nums ${
+                        Math.abs(previewOpenDiff) < 1
+                          ? "text-success"
+                          : previewOpenDiff < 0
+                            ? "text-destructive"
+                            : "text-warning"
+                      }`}
+                    >
+                      {Math.abs(previewOpenDiff) < 1
+                        ? "Cuadrado exacto"
+                        : previewOpenDiff < 0
+                          ? `Faltante al abrir: ${formatCOP(previewOpenDiff)}`
+                          : `Sobrante al abrir: +${formatCOP(previewOpenDiff)}`}
+                    </p>
+                  )}
                 </div>
 
-                {Math.abs(previewOpenDiff) >= 1 && (
-                  <div
-                    className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-bold tabular-nums ${
-                      previewOpenDiff < 0
-                        ? "border-destructive/40 bg-destructive/10 text-destructive"
-                        : "border-warning/40 bg-warning/10 text-warning"
-                    }`}
-                  >
-                    <AlertTriangle className="h-4 w-4 shrink-0" />
-                    <span>
-                      Diferencia frente al cierre anterior:{" "}
-                      {previewOpenDiff > 0 ? `+${formatCOP(previewOpenDiff)}` : formatCOP(previewOpenDiff)}
-                      {" "}(quedará registrada en auditoría)
-                    </span>
+                {/* Medios digitales + Bodega */}
+                {nonCashAccounts.length > 0 && (
+                  <div className="space-y-2 rounded-2xl border border-white/10 bg-background/50 p-3.5">
+                    <p className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-primary">
+                      <CreditCard className="h-3.5 w-3.5" />
+                      Verificación de Medios Digitales y Cuentas
+                    </p>
+                    <div className="divide-y divide-white/10">
+                      {openMethodDiffs.map(({ acc, expected, declared, diff }) => (
+                        <div
+                          key={acc.id}
+                          className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-1 last:pb-0"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-foreground">
+                              {acc.name}
+                              {acc.isInternalVault && (
+                                <span className="ml-1.5 rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-bold text-warning">
+                                  Bodega
+                                </span>
+                              )}
+                            </p>
+                            <p className="text-[11px] tabular-nums text-muted-foreground">
+                              Esperado sistema: <strong>{formatCOP(expected)}</strong>
+                            </p>
+                          </div>
+                          <div className="flex flex-col items-end gap-0.5">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={!canEdit}
+                              value={openByMethod[acc.id] ?? String(Math.round(declared))}
+                              onChange={(e) =>
+                                setOpenByMethod((prev) => ({ ...prev, [acc.id]: e.target.value }))
+                              }
+                              className="w-36 rounded-xl border border-white/15 bg-card px-3 py-1.5 text-right text-xs font-bold tabular-nums text-foreground focus:border-primary focus:outline-none"
+                            />
+                            <span
+                              className={`text-[10px] font-bold tabular-nums ${
+                                Math.abs(diff) < 1
+                                  ? "text-success"
+                                  : diff < 0
+                                    ? "text-destructive"
+                                    : "text-warning"
+                              }`}
+                            >
+                              {Math.abs(diff) < 1
+                                ? "Cuadrado"
+                                : diff < 0
+                                  ? `Faltante ${formatCOP(diff)}`
+                                  : `Sobrante +${formatCOP(diff)}`}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {openDiscrepancyItems.length > 0 && (
+                  <div className="space-y-2 rounded-2xl border border-warning/45 bg-warning/10 p-3.5 text-xs">
+                    <div className="flex items-start gap-2 font-bold text-warning">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <div>
+                        <p>Alerta de diferencia al abrir turno</p>
+                        <div className="mt-1 flex flex-wrap gap-1.5 tabular-nums">
+                          {openDiscrepancyItems.map((item) => (
+                            <span
+                              key={item.id}
+                              className={`rounded-lg px-2 py-0.5 text-[11px] font-bold ${
+                                item.diff < 0
+                                  ? "bg-destructive/20 text-destructive"
+                                  : "bg-warning/20 text-warning"
+                              }`}
+                            >
+                              {item.name}: {item.diff > 0 ? `+${formatCOP(item.diff)}` : formatCOP(item.diff)}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                    <label className="flex cursor-pointer items-start gap-2 rounded-xl bg-background/60 p-2.5 text-[11px] text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={syncOpenDiffs}
+                        onChange={(e) => setSyncOpenDiffs(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 accent-primary"
+                      />
+                      <span>
+                        <strong>Registrar diferencias en Ingresos y Egresos</strong> (sobrantes como
+                        Ingreso y faltantes como Egreso) para iniciar el turno 100% sincronizado.
+                      </span>
+                    </label>
                   </div>
                 )}
 
@@ -697,7 +951,7 @@ export function CashShiftView({
                   <input
                     type="text"
                     disabled={!canEdit}
-                    placeholder="Ej. Base verificada turno noche"
+                    placeholder="Ej. Base y saldos digitales verificados al abrir"
                     value={openNotes}
                     onChange={(e) => setOpenNotes(e.target.value)}
                     className="w-full rounded-xl border border-white/15 bg-background px-3.5 py-2.5 text-sm"
@@ -711,7 +965,9 @@ export function CashShiftView({
                   className="press-response flex min-h-13 w-full items-center justify-center gap-2 rounded-2xl bg-success px-5 text-sm font-bold text-primary-foreground disabled:opacity-50"
                 >
                   <Unlock className="h-4 w-4" />
-                  Abrir Caja e Iniciar Ventas
+                  {openDiscrepancyItems.length > 0 && syncOpenDiffs
+                    ? "Abrir Caja y Sincronizar Diferencias"
+                    : "Abrir Caja e Iniciar Ventas"}
                 </button>
               </div>
             </div>
@@ -728,21 +984,49 @@ export function CashShiftView({
                 </div>
               )}
 
-              {Math.abs(activeShift.openingDiscrepancy) >= 1 && (
-                <div className="flex items-center gap-2 rounded-2xl border border-warning/35 bg-warning/10 px-4 py-2 text-xs text-warning">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  <span>
-                    Este turno abrió con {formatCOP(activeShift.report.openingFloat)} (diferencia
-                    de apertura:{" "}
-                    <strong>
-                      {activeShift.openingDiscrepancy > 0
-                        ? `+${formatCOP(activeShift.openingDiscrepancy)}`
-                        : formatCOP(activeShift.openingDiscrepancy)}
-                    </strong>
-                    ).
-                  </span>
-                </div>
-              )}
+              {(() => {
+                const openingAlerts = Object.values(activeShift.openingByMethod ?? {}).filter(
+                  (m) => Math.abs(m.discrepancy) >= 1,
+                );
+                if (openingAlerts.length === 0 && Math.abs(activeShift.openingDiscrepancy) < 1) {
+                  return null;
+                }
+                return (
+                  <div className="flex items-start gap-2 rounded-2xl border border-warning/35 bg-warning/10 px-4 py-2.5 text-xs text-warning">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="space-y-1">
+                      <p className="font-bold">Alerta registrada en la apertura de este turno:</p>
+                      <div className="flex flex-wrap gap-1.5 tabular-nums">
+                        {openingAlerts.length > 0 ? (
+                          openingAlerts.map((m) => (
+                            <span
+                              key={m.paymentMethodId}
+                              className={`rounded-lg px-2 py-0.5 text-[11px] font-bold ${
+                                m.discrepancy < 0
+                                  ? "bg-destructive/20 text-destructive"
+                                  : "bg-warning/20 text-warning"
+                              }`}
+                            >
+                              {m.name}:{" "}
+                              {m.discrepancy > 0
+                                ? `+${formatCOP(m.discrepancy)}`
+                                : formatCOP(m.discrepancy)}
+                              {m.syncedToLedger ? " · ajustado en libro" : ""}
+                            </span>
+                          ))
+                        ) : (
+                          <span>
+                            Efectivo:{" "}
+                            {activeShift.openingDiscrepancy > 0
+                              ? `+${formatCOP(activeShift.openingDiscrepancy)}`
+                              : formatCOP(activeShift.openingDiscrepancy)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* 3 KPIs esenciales del turno actual */}
               <div className="grid gap-3 sm:grid-cols-3">
@@ -786,11 +1070,21 @@ export function CashShiftView({
                     {activeShift.report.paymentBreakdown
                       .filter((m) => !m.countsAsPhysicalCash)
                       .map((m) => (
-                        <div key={m.paymentMethodId} className="flex justify-between">
-                          <span className="text-muted-foreground">{m.paymentMethodName}</span>
-                          <span className="font-bold text-foreground">
-                            {formatCOP(m.totalCollected)}
-                          </span>
+                        <div key={m.paymentMethodId} className="space-y-0.5">
+                          <div className="flex justify-between">
+                            <span className="text-muted-foreground">{m.paymentMethodName}</span>
+                            <span className="font-bold text-foreground">
+                              {formatCOP(m.totalCollected)}
+                            </span>
+                          </div>
+                          {(m.feeCollected ?? 0) > 0 && (
+                            <div className="flex justify-between text-[10px] text-warning">
+                              <span>Voucher (incl. comisión +{formatCOP(m.feeCollected)})</span>
+                              <span className="font-semibold">
+                                {formatCOP(m.totalChargedWithFees ?? m.totalCollected + m.feeCollected)}
+                              </span>
+                            </div>
+                          )}
                         </div>
                       ))}
                     {activeShift.report.totalCreditIssued > 0 && (
@@ -1109,6 +1403,108 @@ export function CashShiftView({
                     </div>
                   </div>
 
+                  {/* Validación de medios digitales y Bodega al cierre */}
+                  {nonCashAccounts.length > 0 && (
+                    <div className="space-y-2 rounded-2xl border border-white/10 bg-background/50 p-3.5">
+                      <p className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-primary">
+                        <CreditCard className="h-3.5 w-3.5" />
+                        Cuadre de Medios Digitales y Cuentas al Cierre
+                      </p>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {closeMethodDiffs.map(({ acc, expected, declared, diff }) => (
+                          <div
+                            key={acc.id}
+                            className={`rounded-xl border p-2.5 ${
+                              Math.abs(diff) < 1
+                                ? "border-white/10 bg-card/60"
+                                : diff < 0
+                                  ? "border-destructive/40 bg-destructive/10"
+                                  : "border-warning/40 bg-warning/10"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-foreground">
+                                {acc.name}
+                                {acc.isInternalVault ? " (Bodega)" : ""}
+                              </span>
+                              <span className="text-[10px] tabular-nums text-muted-foreground">
+                                Esperado: {formatCOP(expected)}
+                              </span>
+                            </div>
+                            <div className="mt-1.5 flex items-center justify-between gap-2">
+                              <input
+                                type="number"
+                                min={0}
+                                value={closeByMethod[acc.id] ?? String(Math.round(declared))}
+                                onChange={(e) =>
+                                  setCloseByMethod((prev) => ({
+                                    ...prev,
+                                    [acc.id]: e.target.value,
+                                  }))
+                                }
+                                className="w-32 rounded-lg border border-white/15 bg-background px-2.5 py-1 text-right text-xs font-bold tabular-nums"
+                              />
+                              <span
+                                className={`text-[11px] font-bold tabular-nums ${
+                                  Math.abs(diff) < 1
+                                    ? "text-success"
+                                    : diff < 0
+                                      ? "text-destructive"
+                                      : "text-warning"
+                                }`}
+                              >
+                                {Math.abs(diff) < 1
+                                  ? "Cuadrado"
+                                  : diff < 0
+                                    ? `Faltante ${formatCOP(diff)}`
+                                    : `Sobrante +${formatCOP(diff)}`}
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {closeDiscrepancyItems.length > 0 && (
+                    <div className="space-y-2 rounded-2xl border border-warning/45 bg-warning/10 p-3.5 text-xs">
+                      <div className="flex items-start gap-2 font-bold text-warning">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <div>
+                          <p>Alerta de diferencia al cerrar turno</p>
+                          <div className="mt-1 flex flex-wrap gap-1.5 tabular-nums">
+                            {closeDiscrepancyItems.map((item) => (
+                              <span
+                                key={item.id}
+                                className={`rounded-lg px-2 py-0.5 text-[11px] font-bold ${
+                                  item.diff < 0
+                                    ? "bg-destructive/20 text-destructive"
+                                    : "bg-warning/20 text-warning"
+                                }`}
+                              >
+                                {item.name}:{" "}
+                                {item.diff > 0 ? `+${formatCOP(item.diff)}` : formatCOP(item.diff)}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                      <label className="flex cursor-pointer items-start gap-2 rounded-xl bg-background/60 p-2.5 text-[11px] text-foreground">
+                        <input
+                          type="checkbox"
+                          checked={syncCloseDiffs}
+                          onChange={(e) => setSyncCloseDiffs(e.target.checked)}
+                          className="mt-0.5 h-4 w-4 accent-primary"
+                        />
+                        <span>
+                          <strong>Registrar diferencias en Ingresos y Egresos</strong> (sobrantes
+                          como Ingreso y faltantes como Egreso) para dejar todas las cuentas
+                          sincronizadas al cierre.
+                        </span>
+                      </label>
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
                       <input
@@ -1220,10 +1616,24 @@ export function CashShiftView({
           <div className="grid gap-5 lg:grid-cols-2">
             {/* Columna Izquierda: NOS DEBEN (Clientes) */}
             <section className="solid-card space-y-3 rounded-2xl p-4">
-              <h3 className="flex items-center gap-2 font-display text-base font-bold text-success">
-                <Users className="h-4 w-4" />
-                Nos Deben · Cartera Clientes
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="flex items-center gap-2 font-display text-base font-bold text-success">
+                  <Users className="h-4 w-4" />
+                  Nos Deben · Cartera Clientes
+                </h3>
+                {onOpenCustomers && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      haptics.tap();
+                      onOpenCustomers();
+                    }}
+                    className="press-response rounded-xl bg-secondary px-2.5 py-1.5 text-[11px] font-bold text-foreground hover:bg-secondary/80"
+                  >
+                    Lista Blanca / Negra
+                  </button>
+                )}
+              </div>
               {debtors.length === 0 ? (
                 <p className="rounded-xl bg-background/50 p-5 text-center text-xs text-muted-foreground">
                   Ningún cliente tiene saldo pendiente.
@@ -1272,36 +1682,60 @@ export function CashShiftView({
                         </div>
                       </div>
 
-                      {repayCustomerId === c.id && (
-                        <div className="grid gap-2 border-t border-white/10 pt-2 sm:grid-cols-3">
-                          <input
-                            type="number"
-                            min={1}
-                            value={repayAmount}
-                            onChange={(e) => setRepayAmount(e.target.value)}
-                            className="rounded-lg border border-white/15 bg-card px-2.5 py-1.5 font-bold tabular-nums"
-                          />
-                          <select
-                            value={repayMethodId || store.paymentMethods[0]?.id || ""}
-                            onChange={(e) => setRepayMethodId(e.target.value)}
-                            className="rounded-lg border border-white/15 bg-card px-2 py-1.5"
-                          >
-                            {store.paymentMethods.map((pm) => (
-                              <option key={pm.id} value={pm.id}>
-                                {pm.name}
-                              </option>
-                            ))}
-                          </select>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleRegisterRepayment(c.id)}
-                            className="rounded-lg bg-success px-3 py-1.5 font-bold text-primary-foreground"
-                          >
-                            Confirmar Abono
-                          </button>
-                        </div>
-                      )}
+                      {repayCustomerId === c.id && (() => {
+                        const selectedPm =
+                          store.paymentMethods.find((pm) => pm.id === repayMethodId) ??
+                          store.paymentMethods[0];
+                        const repayFee = calculatePaymentMethodFee(
+                          Math.max(0, Number(repayAmount) || 0),
+                          selectedPm,
+                        );
+                        return (
+                          <div className="space-y-2 border-t border-white/10 pt-2">
+                            <div className="grid gap-2 sm:grid-cols-3">
+                              <input
+                                type="number"
+                                min={1}
+                                value={repayAmount}
+                                onChange={(e) => setRepayAmount(e.target.value)}
+                                className="rounded-lg border border-white/15 bg-card px-2.5 py-1.5 font-bold tabular-nums"
+                              />
+                              <select
+                                value={repayMethodId || store.paymentMethods[0]?.id || ""}
+                                onChange={(e) => setRepayMethodId(e.target.value)}
+                                className="rounded-lg border border-white/15 bg-card px-2 py-1.5"
+                              >
+                                {store.paymentMethods.map((pm) => {
+                                  const badge = formatPaymentMethodFeeLabel(pm);
+                                  return (
+                                    <option key={pm.id} value={pm.id}>
+                                      {pm.name}
+                                      {badge ? ` (${badge})` : ""}
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleRegisterRepayment(c.id)}
+                                className="rounded-lg bg-success px-3 py-1.5 font-bold text-primary-foreground"
+                              >
+                                {repayFee.feeAmount > 0
+                                  ? `Cobrar ${formatCOP(repayFee.totalCharged)}`
+                                  : "Confirmar Abono"}
+                              </button>
+                            </div>
+                            {repayFee.feeAmount > 0 && (
+                              <p className="text-[11px] tabular-nums text-warning">
+                                Abono deuda: {formatCOP(repayFee.baseAmount)} + Comisión{" "}
+                                {selectedPm?.name}: +{formatCOP(repayFee.feeAmount)} →{" "}
+                                <strong>Total a cobrar: {formatCOP(repayFee.totalCharged)}</strong>
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {ledgerCustomerId === c.id && (
                         <div className="divide-y divide-white/10 rounded-lg bg-card/80 px-2.5 text-[11px] tabular-nums">
@@ -1541,7 +1975,7 @@ export function CashShiftView({
                       <span>Base: {formatCOP(sh.openingFloat)}</span>
                       {Math.abs(sh.openingDiscrepancy) >= 1 && (
                         <span className="font-bold text-warning">
-                          Dif. apertura:{" "}
+                          Dif. apertura efectivo:{" "}
                           {sh.openingDiscrepancy > 0
                             ? `+${formatCOP(sh.openingDiscrepancy)}`
                             : formatCOP(sh.openingDiscrepancy)}
@@ -1556,6 +1990,51 @@ export function CashShiftView({
                         <span>Quedó en caja: {formatCOP(sh.closingCashLeft)}</span>
                       )}
                     </div>
+                    {(() => {
+                      const openMethodAlerts = Object.values(sh.openingByMethod ?? {}).filter(
+                        (m) => Math.abs(m.discrepancy) >= 1,
+                      );
+                      const closeMethodAlerts = Object.values(sh.closingByMethod ?? {}).filter(
+                        (m) => Math.abs(m.discrepancy) >= 1,
+                      );
+                      if (openMethodAlerts.length === 0 && closeMethodAlerts.length === 0) return null;
+                      return (
+                        <div className="mt-1.5 flex flex-wrap gap-1.5 text-[10px]">
+                          {openMethodAlerts.map((m) => (
+                            <span
+                              key={`op-${m.paymentMethodId}`}
+                              className={`rounded-md px-1.5 py-0.5 font-bold ${
+                                m.discrepancy < 0
+                                  ? "bg-destructive/15 text-destructive"
+                                  : "bg-warning/15 text-warning"
+                              }`}
+                            >
+                              Apertura {m.name}:{" "}
+                              {m.discrepancy > 0
+                                ? `+${formatCOP(m.discrepancy)}`
+                                : formatCOP(m.discrepancy)}
+                              {m.syncedToLedger ? " ✓" : ""}
+                            </span>
+                          ))}
+                          {closeMethodAlerts.map((m) => (
+                            <span
+                              key={`cl-${m.paymentMethodId}`}
+                              className={`rounded-md px-1.5 py-0.5 font-bold ${
+                                m.discrepancy < 0
+                                  ? "bg-destructive/15 text-destructive"
+                                  : "bg-warning/15 text-warning"
+                              }`}
+                            >
+                              Cierre {m.name}:{" "}
+                              {m.discrepancy > 0
+                                ? `+${formatCOP(m.discrepancy)}`
+                                : formatCOP(m.discrepancy)}
+                              {m.syncedToLedger ? " ✓" : ""}
+                            </span>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div className="text-right">
                     <p className="text-sm font-bold text-foreground">

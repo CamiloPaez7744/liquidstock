@@ -19,7 +19,12 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type { UserRole } from "@liquistock/domain";
+import {
+  calculatePaymentMethodFee,
+  formatPaymentMethodFeeLabel,
+  type PaymentFeeType,
+  type UserRole,
+} from "@liquistock/domain";
 import {
   apiFetch,
   resolveImageUrl,
@@ -27,6 +32,7 @@ import {
   type StoredBranchMembership,
 } from "../../infrastructure/api/api-client.js";
 import type { useLiquiStock } from "../../infrastructure/sync/useLiquiStock.js";
+import { ImageCropModal } from "../../shared/components/ImageCropModal.js";
 import { haptics } from "../../shared/lib/haptics.js";
 
 interface ManagedUser {
@@ -47,6 +53,8 @@ export function UsersBranchesView({
   canEdit = true,
   isAdmin = true,
   onProfileOrBranchesChanged,
+  sectionMode = "all",
+  embedded = false,
 }: {
   store: ReturnType<typeof useLiquiStock>;
   branchId: string;
@@ -56,7 +64,12 @@ export function UsersBranchesView({
   canEdit?: boolean;
   isAdmin?: boolean;
   onProfileOrBranchesChanged: () => Promise<void>;
+  sectionMode?: "all" | "bar_branches" | "tables_payments" | "team";
+  embedded?: boolean;
 }) {
+  const showBarAndBranches = sectionMode === "all" || sectionMode === "bar_branches";
+  const showTeam = sectionMode === "all" || sectionMode === "team";
+  const showTablesAndPayments = sectionMode === "all" || sectionMode === "tables_payments";
   const activeMembership =
     memberships.find((m) => m.branchId === branchId) ?? memberships[0];
   const activeOrg =
@@ -82,6 +95,7 @@ export function UsersBranchesView({
   const [tiktok, setTiktok] = useState(activeOrg?.socialLinks?.tiktok ?? "");
   const [website, setWebsite] = useState(activeOrg?.socialLinks?.website ?? "");
   const [uploadingLogo, setUploadingLogo] = useState(false);
+  const [pendingLogoFile, setPendingLogoFile] = useState<File | null>(null);
 
   // Agregar nuevo Bar adicional (va a aprobación SuperAdmin)
   const [showNewBarForm, setShowNewBarForm] = useState(false);
@@ -118,9 +132,15 @@ export function UsersBranchesView({
 
   const [newPaymentName, setNewPaymentName] = useState("");
   const [newPaymentCash, setNewPaymentCash] = useState(false);
+  const [newPaymentFeeType, setNewPaymentFeeType] = useState<PaymentFeeType>("none");
+  const [newPaymentFeePercent, setNewPaymentFeePercent] = useState("");
+  const [newPaymentFeeFixed, setNewPaymentFeeFixed] = useState("");
   const [editingPmId, setEditingPmId] = useState<string | null>(null);
   const [editPmName, setEditPmName] = useState("");
   const [editPmCash, setEditPmCash] = useState(false);
+  const [editPmFeeType, setEditPmFeeType] = useState<PaymentFeeType>("none");
+  const [editPmFeePercent, setEditPmFeePercent] = useState("");
+  const [editPmFeeFixed, setEditPmFeeFixed] = useState("");
   const [confirmDeletePmId, setConfirmDeletePmId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -437,11 +457,23 @@ export function UsersBranchesView({
         body: JSON.stringify({
           name: newPaymentName.trim(),
           countsAsPhysicalCash: newPaymentCash,
+          feeType: newPaymentFeeType,
+          feePercent:
+            newPaymentFeeType === "percentage" || newPaymentFeeType === "percentage_plus_fixed"
+              ? Math.max(0, Number(newPaymentFeePercent) || 0)
+              : 0,
+          feeFixedAmount:
+            newPaymentFeeType === "fixed" || newPaymentFeeType === "percentage_plus_fixed"
+              ? Math.max(0, Number(newPaymentFeeFixed) || 0)
+              : 0,
         }),
       });
       haptics.success();
       setNewPaymentName("");
       setNewPaymentCash(false);
+      setNewPaymentFeeType("none");
+      setNewPaymentFeePercent("");
+      setNewPaymentFeeFixed("");
       await store.refresh();
       notify("ok", "Medio de pago agregado ✓");
     } catch (err) {
@@ -460,6 +492,15 @@ export function UsersBranchesView({
         body: JSON.stringify({
           name: editPmName.trim(),
           countsAsPhysicalCash: editPmCash,
+          feeType: editPmFeeType,
+          feePercent:
+            editPmFeeType === "percentage" || editPmFeeType === "percentage_plus_fixed"
+              ? Math.max(0, Number(editPmFeePercent) || 0)
+              : 0,
+          feeFixedAmount:
+            editPmFeeType === "fixed" || editPmFeeType === "percentage_plus_fixed"
+              ? Math.max(0, Number(editPmFeeFixed) || 0)
+              : 0,
         }),
       });
       haptics.success();
@@ -495,7 +536,7 @@ export function UsersBranchesView({
 
   return (
     <div className="space-y-6">
-      {!canEdit && (
+      {!canEdit && !embedded && (
         <div className="flex items-center gap-2 rounded-2xl border border-warning/35 bg-warning/10 px-4 py-3 text-xs font-semibold text-warning">
           <Eye className="h-4 w-4 shrink-0" />
           <span>
@@ -520,7 +561,7 @@ export function UsersBranchesView({
 
       <fieldset disabled={!canEdit} className="space-y-6">
       {/* 1. IDENTIDAD DEL BAR: Logo, Razón Social, NIT y Redes Sociales */}
-      {activeOrg && (
+      {showBarAndBranches && activeOrg && (
         <section className="solid-card space-y-4 rounded-2xl border-primary/25 p-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
@@ -554,7 +595,8 @@ export function UsersBranchesView({
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
-                  if (f) void handleUploadLogo(f);
+                  e.target.value = "";
+                  if (f) setPendingLogoFile(f);
                 }}
               />
             </label>
@@ -702,6 +744,7 @@ export function UsersBranchesView({
       )}
 
       {/* 2. Administración de Usuarios */}
+      {showTeam && (
       <section className="solid-card space-y-4 rounded-2xl p-5">
         <div className="flex items-center gap-2">
           <Users className="h-5 w-5 text-primary" />
@@ -889,8 +932,10 @@ export function UsersBranchesView({
           ))}
         </div>
       </section>
+      )}
 
       {/* 3. Mis Bares y Sucursales Multi-Sede */}
+      {showBarAndBranches && (
       <section className="solid-card space-y-4 rounded-2xl p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -1066,8 +1111,10 @@ export function UsersBranchesView({
           </button>
         </form>
       </section>
+      )}
 
       {/* 4. Mesas y Medios de Pago de la Sucursal Actual */}
+      {showTablesAndPayments && (
       <div className="grid gap-4 lg:grid-cols-2">
         <section className="solid-card space-y-3 rounded-2xl p-5">
           <div className="flex items-center gap-2">
@@ -1220,62 +1267,140 @@ export function UsersBranchesView({
                   className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-background/60 px-3 py-2 text-xs"
                 >
                   {isEditing ? (
-                    <div className="flex flex-1 flex-wrap items-center gap-2">
-                      <input
-                        type="text"
-                        value={editPmName}
-                        onChange={(e) => setEditPmName(e.target.value)}
-                        placeholder="Nombre medio de pago"
-                        className="min-w-32 flex-1 rounded-lg border border-success/40 bg-card px-2.5 py-1.5 text-xs font-semibold"
-                      />
-                      <label className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <div className="flex flex-1 flex-col gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <input
-                          type="checkbox"
-                          checked={editPmCash}
-                          onChange={(e) => setEditPmCash(e.target.checked)}
-                          className="accent-success"
+                          type="text"
+                          value={editPmName}
+                          onChange={(e) => setEditPmName(e.target.value)}
+                          placeholder="Nombre medio de pago"
+                          className="min-w-32 flex-1 rounded-lg border border-success/40 bg-card px-2.5 py-1.5 text-xs font-semibold"
                         />
-                        Efectivo
-                      </label>
-                      <button
-                        type="button"
-                        disabled={busy || !editPmName.trim()}
-                        onClick={() => void handleSavePaymentMethod(pm.id)}
-                        className="press-response flex h-8 w-8 items-center justify-center rounded-lg bg-success text-primary-foreground"
-                        title="Guardar"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditingPmId(null)}
-                        className="press-response flex h-8 w-8 items-center justify-center rounded-lg bg-secondary text-muted-foreground"
-                        title="Cancelar"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
+                        <label className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                          <input
+                            type="checkbox"
+                            checked={editPmCash}
+                            onChange={(e) => setEditPmCash(e.target.checked)}
+                            className="accent-success"
+                          />
+                          Efectivo
+                        </label>
+                        <button
+                          type="button"
+                          disabled={busy || !editPmName.trim()}
+                          onClick={() => void handleSavePaymentMethod(pm.id)}
+                          className="press-response flex h-8 w-8 items-center justify-center rounded-lg bg-success text-primary-foreground"
+                          title="Guardar"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingPmId(null)}
+                          className="press-response flex h-8 w-8 items-center justify-center rounded-lg bg-secondary text-muted-foreground"
+                          title="Cancelar"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-white/10 bg-card/70 p-2">
+                        <span className="text-[11px] font-semibold text-muted-foreground">
+                          Comisión / Recargo:
+                        </span>
+                        <select
+                          value={editPmFeeType}
+                          onChange={(e) => setEditPmFeeType(e.target.value as PaymentFeeType)}
+                          className="rounded-lg border border-white/15 bg-background px-2 py-1 text-[11px] font-semibold"
+                        >
+                          <option value="none">Sin comisión</option>
+                          <option value="percentage">Porcentaje (%)</option>
+                          <option value="fixed">Valor fijo ($)</option>
+                          <option value="percentage_plus_fixed">Porcentaje (%) + Fijo ($)</option>
+                        </select>
+                        {(editPmFeeType === "percentage" ||
+                          editPmFeeType === "percentage_plus_fixed") && (
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min={0}
+                              max={100}
+                              step="0.01"
+                              placeholder="Ej. 3"
+                              value={editPmFeePercent}
+                              onChange={(e) => setEditPmFeePercent(e.target.value)}
+                              className="w-20 rounded-lg border border-white/15 bg-background px-2 py-1 text-[11px] font-bold tabular-nums"
+                            />
+                            <span className="text-[11px] font-bold text-warning">%</span>
+                          </div>
+                        )}
+                        {(editPmFeeType === "fixed" ||
+                          editPmFeeType === "percentage_plus_fixed") && (
+                          <div className="flex items-center gap-1">
+                            <span className="text-[11px] font-bold text-warning">$</span>
+                            <input
+                              type="number"
+                              min={0}
+                              step="100"
+                              placeholder="Ej. 900"
+                              value={editPmFeeFixed}
+                              onChange={(e) => setEditPmFeeFixed(e.target.value)}
+                              className="w-24 rounded-lg border border-white/15 bg-background px-2 py-1 text-[11px] font-bold tabular-nums"
+                            />
+                          </div>
+                        )}
+                        {editPmFeeType !== "none" && (() => {
+                          const sample = calculatePaymentMethodFee(100000, {
+                            feeType: editPmFeeType,
+                            feePercent: Number(editPmFeePercent) || 0,
+                            feeFixedAmount: Number(editPmFeeFixed) || 0,
+                          });
+                          return sample.feeAmount > 0 ? (
+                            <span className="text-[10px] tabular-nums text-warning">
+                              Ej. $100.000 → +${Math.round(sample.feeAmount).toLocaleString("es-CO")} = $
+                              {Math.round(sample.totalCharged).toLocaleString("es-CO")}
+                            </span>
+                          ) : null;
+                        })()}
+                      </div>
                     </div>
                   ) : (
                     <>
-                      <div className="min-w-0">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         <span className="font-semibold text-foreground">{pm.name}</span>
                         {pm.countsAsPhysicalCash && (
-                          <span className="ml-2 rounded bg-success/15 px-1.5 py-0.5 text-[10px] font-bold text-success">
+                          <span className="rounded bg-success/15 px-1.5 py-0.5 text-[10px] font-bold text-success">
                             Efectivo físico
                           </span>
                         )}
+                        {(() => {
+                          const feeBadge = formatPaymentMethodFeeLabel(pm);
+                          return feeBadge ? (
+                            <span className="rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-warning">
+                              Comisión {feeBadge}
+                            </span>
+                          ) : null;
+                        })()}
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
                         <button
                           type="button"
                           disabled={busy}
-                          title="Editar medio de pago"
+                          title="Editar medio de pago y comisión"
                           onClick={() => {
                             haptics.tap();
                             setConfirmDeletePmId(null);
                             setEditingPmId(pm.id);
                             setEditPmName(pm.name);
                             setEditPmCash(pm.countsAsPhysicalCash);
+                            setEditPmFeeType(pm.feeType ?? "none");
+                            setEditPmFeePercent(
+                              pm.feePercent && pm.feePercent > 0 ? String(pm.feePercent) : "",
+                            );
+                            setEditPmFeeFixed(
+                              pm.feeFixedAmount && pm.feeFixedAmount > 0
+                                ? String(pm.feeFixedAmount)
+                                : "",
+                            );
                           }}
                           className="press-response flex h-8 w-8 items-center justify-center rounded-lg bg-secondary text-foreground"
                         >
@@ -1316,35 +1441,112 @@ export function UsersBranchesView({
               );
             })}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              placeholder="Ej. Transferencia, Bold, Bancolombia"
-              value={newPaymentName}
-              onChange={(e) => setNewPaymentName(e.target.value)}
-              className="min-w-44 flex-1 rounded-xl border border-white/15 bg-background px-3 py-2 text-xs"
-            />
-            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <div className="space-y-2 rounded-xl border border-white/10 bg-background/40 p-3">
+            <div className="flex flex-wrap items-center gap-2">
               <input
-                type="checkbox"
-                checked={newPaymentCash}
-                onChange={(e) => setNewPaymentCash(e.target.checked)}
-                className="accent-success"
+                type="text"
+                placeholder="Ej. Datáfono Bold, Transferencia, Bancolombia"
+                value={newPaymentName}
+                onChange={(e) => setNewPaymentName(e.target.value)}
+                className="min-w-44 flex-1 rounded-xl border border-white/15 bg-background px-3 py-2 text-xs"
               />
-              Efectivo físico
-            </label>
-            <button
-              type="button"
-              disabled={busy || !newPaymentName.trim()}
-              onClick={() => void handleAddPaymentMethod()}
-              className="press-response rounded-xl bg-success px-4 py-2 text-xs font-bold text-primary-foreground"
-            >
-              + Medio
-            </button>
+              <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={newPaymentCash}
+                  onChange={(e) => setNewPaymentCash(e.target.checked)}
+                  className="accent-success"
+                />
+                Efectivo físico
+              </label>
+              <button
+                type="button"
+                disabled={busy || !newPaymentName.trim()}
+                onClick={() => void handleAddPaymentMethod()}
+                className="press-response rounded-xl bg-success px-4 py-2 text-xs font-bold text-primary-foreground"
+              >
+                + Medio
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-semibold text-muted-foreground">
+                Comisión / Recargo:
+              </span>
+              <select
+                value={newPaymentFeeType}
+                onChange={(e) => setNewPaymentFeeType(e.target.value as PaymentFeeType)}
+                className="rounded-lg border border-white/15 bg-background px-2.5 py-1.5 text-xs"
+              >
+                <option value="none">Sin comisión</option>
+                <option value="percentage">Porcentaje (%)</option>
+                <option value="fixed">Valor fijo ($)</option>
+                <option value="percentage_plus_fixed">Porcentaje (%) + Fijo ($)</option>
+              </select>
+              {(newPaymentFeeType === "percentage" ||
+                newPaymentFeeType === "percentage_plus_fixed") && (
+                <div className="flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.01"
+                    placeholder="Ej. 3"
+                    value={newPaymentFeePercent}
+                    onChange={(e) => setNewPaymentFeePercent(e.target.value)}
+                    className="w-20 rounded-lg border border-white/15 bg-background px-2.5 py-1.5 text-xs font-bold tabular-nums"
+                  />
+                  <span className="text-xs font-bold text-warning">%</span>
+                </div>
+              )}
+              {(newPaymentFeeType === "fixed" ||
+                newPaymentFeeType === "percentage_plus_fixed") && (
+                <div className="flex items-center gap-1">
+                  <span className="text-xs font-bold text-warning">$</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step="100"
+                    placeholder="Ej. 900"
+                    value={newPaymentFeeFixed}
+                    onChange={(e) => setNewPaymentFeeFixed(e.target.value)}
+                    className="w-24 rounded-lg border border-white/15 bg-background px-2.5 py-1.5 text-xs font-bold tabular-nums"
+                  />
+                </div>
+              )}
+              {newPaymentFeeType !== "none" && (() => {
+                const sample = calculatePaymentMethodFee(100000, {
+                  feeType: newPaymentFeeType,
+                  feePercent: Number(newPaymentFeePercent) || 0,
+                  feeFixedAmount: Number(newPaymentFeeFixed) || 0,
+                });
+                return sample.feeAmount > 0 ? (
+                  <span className="text-[11px] tabular-nums text-warning">
+                    Ej. $100.000 → +${Math.round(sample.feeAmount).toLocaleString("es-CO")} = $
+                    {Math.round(sample.totalCharged).toLocaleString("es-CO")}
+                  </span>
+                ) : null;
+              })()}
+            </div>
           </div>
         </section>
       </div>
+      )}
       </fieldset>
+      {pendingLogoFile && (
+        <ImageCropModal
+          file={pendingLogoFile}
+          title="Ajustar Logo del Bar"
+          subtitle="Encuadra o recorta tu logo (soporta transparencia PNG)"
+          defaultAspect="1:1"
+          defaultCircular
+          defaultFitMode="contain"
+          onCancel={() => setPendingLogoFile(null)}
+          onConfirm={async (cropped) => {
+            await handleUploadLogo(cropped);
+            setPendingLogoFile(null);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -15,8 +15,10 @@ import {
   X,
 } from "lucide-react";
 import {
+  calculatePaymentMethodFee,
   evaluateCreditRequest,
   evaluateSubAccountPromotion,
+  formatPaymentMethodFeeLabel,
   isPromotionEligibleAt,
   type Customer,
   type OrderItemLine,
@@ -52,8 +54,20 @@ interface CheckoutModalProps {
     quantity?: number;
   }) => Promise<void>;
   onApplyManualPromo: (rule: PromotionRule) => Promise<void>;
-  onPay: (paymentMethodId: string, amount: number, methodName: string) => Promise<void>;
+  onPay: (
+    paymentMethodId: string,
+    amount: number,
+    methodName: string,
+    feeAmount: number,
+  ) => Promise<void>;
   onChargeCredit: (customer: Customer, amount: number, adminOverride: boolean) => Promise<void>;
+  onRegisterBlacklistDebt: (input: {
+    fullName: string;
+    phone: string;
+    nickname?: string;
+    reason: string;
+    amount: number;
+  }) => Promise<void>;
   onClose: () => void;
 }
 
@@ -83,6 +97,7 @@ export function CheckoutModal({
   onApplyManualPromo,
   onPay,
   onChargeCredit,
+  onRegisterBlacklistDebt,
   onClose,
 }: CheckoutModalProps) {
   const roundMoney = (value: number) => Math.round(value * 100) / 100;
@@ -109,13 +124,37 @@ export function CheckoutModal({
   const [quickPhone, setQuickPhone] = useState("");
   const [quickLimit, setQuickLimit] = useState("");
   const [quickError, setQuickError] = useState<string | null>(null);
+  const hasAnyWhitelistCustomer = useMemo(
+    () => customers.some((c) => c.creditStatus === "whitelist_credit"),
+    [customers],
+  );
+  const canUseWhitelist = enableCredit || hasAnyWhitelistCustomer;
+  const [showBlacklistIncident, setShowBlacklistIncident] = useState(!canUseWhitelist);
+  const [blFullName, setBlFullName] = useState("");
+  const [blPhone, setBlPhone] = useState("");
+  const [blNickname, setBlNickname] = useState("");
+  const [blReason, setBlReason] = useState("No pudo pagar al cierre de la cuenta");
+  const [blAmount, setBlAmount] = useState(String(remaining));
+  const [blError, setBlError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const selectedMethod = paymentMethods.find((m) => m.id === selectedMethodId) ?? paymentMethods[0];
+  const numericPayAmount = Math.min(remaining, Math.max(0, Number(payAmount) || 0));
+  const feeCalc = useMemo(
+    () => calculatePaymentMethodFee(numericPayAmount, selectedMethod),
+    [numericPayAmount, selectedMethod],
+  );
+  const selectedMethodFeeBadge = formatPaymentMethodFeeLabel(selectedMethod);
 
   // Keep payment amount synchronized whenever a courtesy or manual promotion lowers the balance!
   useEffect(() => {
     setPayAmount(String(remaining));
-    setCashTendered(String(remaining));
+    setBlAmount(String(remaining));
   }, [remaining]);
+
+  useEffect(() => {
+    setCashTendered(String(feeCalc.totalCharged));
+  }, [feeCalc.totalCharged]);
 
   const { isoDay, hhmm, yyyymmdd } = getCurrentIsoDayAndTime();
 
@@ -133,6 +172,7 @@ export function CheckoutModal({
         menuProductId: i.menuProductId!,
         presentationId: i.presentationId!,
         presentationGroup: i.presentationGroupSnap,
+        presentationName: i.presentationNameSnap,
         unitPrice: i.unitPriceSnap,
         quantity: i.quantity,
       }));
@@ -152,9 +192,7 @@ export function CheckoutModal({
       }));
   }, [promotionRules, items, isoDay, hhmm, yyyymmdd]);
 
-  const selectedMethod = paymentMethods.find((m) => m.id === selectedMethodId) ?? paymentMethods[0];
-  const numericPayAmount = Math.min(remaining, Math.max(0, Number(payAmount) || 0));
-  const changeDue = Math.max(0, (Number(cashTendered) || 0) - numericPayAmount);
+  const changeDue = Math.max(0, (Number(cashTendered) || 0) - feeCalc.totalCharged);
 
   const allySubtotal = useMemo(
     () => items.filter((i) => i.allyIdSnap).reduce((acc, i) => acc + i.lineTotal, 0),
@@ -164,24 +202,47 @@ export function CheckoutModal({
 
   const filteredCustomers = useMemo(() => {
     const q = customerSearch.trim().toLowerCase();
-    if (!q) return customers;
-    return customers.filter(
-      (c) =>
-        c.fullName.toLowerCase().includes(q) ||
-        (c.nickname?.toLowerCase().includes(q) ?? false) ||
-        (c.phone?.includes(q) ?? false),
-    );
+    const list = !q
+      ? customers
+      : customers.filter(
+          (c) =>
+            c.fullName.toLowerCase().includes(q) ||
+            (c.nickname?.toLowerCase().includes(q) ?? false) ||
+            (c.phone?.toLowerCase().includes(q) ?? false),
+        );
+    const rank = (s: Customer["creditStatus"]) =>
+      s === "whitelist_credit" ? 0 : s === "standard" ? 1 : 2;
+    return [...list].sort((a, b) => rank(a.creditStatus) - rank(b.creditStatus));
   }, [customers, customerSearch]);
+
+  const hasWhitelistMatch = useMemo(
+    () => filteredCustomers.some((c) => c.creditStatus === "whitelist_credit"),
+    [filteredCustomers],
+  );
+
+  const openBlacklistFormWith = (prefill?: { fullName?: string; phone?: string; nickname?: string }) => {
+    const rawSearch = customerSearch.trim();
+    const searchLooksLikePhone = rawSearch.replace(/\D/g, "").length >= 7 && !/[a-zA-Z]/.test(rawSearch);
+    haptics.tap();
+    setBlError(null);
+    setShowQuickAddWhitelist(false);
+    setBlFullName(prefill?.fullName ?? (searchLooksLikePhone ? "" : rawSearch));
+    setBlPhone(prefill?.phone ?? (searchLooksLikePhone ? rawSearch : ""));
+    setBlNickname(prefill?.nickname ?? "");
+    setBlAmount(String(remaining));
+    setShowBlacklistIncident(true);
+  };
 
   const selectedCustomer = customers.find((c) => c.id === selectedCustomerId) ?? null;
   const creditEval = selectedCustomer ? evaluateCreditRequest(selectedCustomer, remaining) : null;
 
+  const targetBillBase = feeCalc.totalCharged > 0 ? feeCalc.totalCharged : remaining;
   const quickBills = [
-    remaining,
-    Math.ceil(remaining / 10000) * 10000,
-    Math.ceil(remaining / 50000) * 50000,
+    targetBillBase,
+    Math.ceil(targetBillBase / 10000) * 10000,
+    Math.ceil(targetBillBase / 50000) * 50000,
     100000,
-  ].filter((v, idx, arr) => v >= remaining && arr.indexOf(v) === idx);
+  ].filter((v, idx, arr) => v >= targetBillBase && arr.indexOf(v) === idx);
 
   const handleConfirmPay = async () => {
     if (!selectedMethod || busy) return;
@@ -190,7 +251,7 @@ export function CheckoutModal({
       setBusy(true);
       try {
         haptics.success();
-        await onPay(selectedMethod.id, 0, "Cortesía 100%");
+        await onPay(selectedMethod.id, 0, "Cortesía 100%", 0);
       } finally {
         setBusy(false);
       }
@@ -200,7 +261,7 @@ export function CheckoutModal({
     setBusy(true);
     try {
       haptics.success();
-      await onPay(selectedMethod.id, numericPayAmount, selectedMethod.name);
+      await onPay(selectedMethod.id, numericPayAmount, selectedMethod.name, feeCalc.feeAmount);
     } finally {
       setBusy(false);
     }
@@ -278,7 +339,7 @@ export function CheckoutModal({
               </div>
             </div>
 
-            <div className={`grid gap-2 ${enableCredit ? "grid-cols-2 sm:grid-cols-4" : "grid-cols-3"}`}>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               <button
                 type="button"
                 onClick={() => {
@@ -325,23 +386,22 @@ export function CheckoutModal({
                 <PlusCircle className="h-4 w-4" />
                 Adicional
               </button>
-              {enableCredit && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    haptics.tap();
-                    setMode("credit");
-                  }}
-                  className={`press-response flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-2 text-xs font-bold ${
-                    mode === "credit"
-                      ? "bg-warning text-primary-foreground"
-                      : "bg-secondary text-muted-foreground"
-                  }`}
-                >
-                  <BookOpen className="h-4 w-4" />
-                  Fiar
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => {
+                  haptics.tap();
+                  if (!canUseWhitelist) setShowBlacklistIncident(true);
+                  setMode("credit");
+                }}
+                className={`press-response flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-2 text-xs font-bold ${
+                  mode === "credit"
+                    ? "bg-warning text-primary-foreground"
+                    : "bg-secondary text-muted-foreground"
+                }`}
+              >
+                <BookOpen className="h-4 w-4" />
+                {canUseWhitelist ? "Fiar / Deuda" : "No pagó"}
+              </button>
             </div>
           </div>
 
@@ -356,6 +416,7 @@ export function CheckoutModal({
                   <div className="grid grid-cols-2 gap-2.5">
                     {paymentMethods.map((pm) => {
                       const active = pm.id === selectedMethod?.id;
+                      const feeLabel = formatPaymentMethodFeeLabel(pm);
                       return (
                         <button
                           key={pm.id}
@@ -364,13 +425,18 @@ export function CheckoutModal({
                             haptics.tap();
                             setSelectedMethodId(pm.id);
                           }}
-                          className={`press-response flex min-h-14 items-center justify-center rounded-2xl border px-3 text-sm font-bold ${
+                          className={`press-response flex min-h-14 flex-col items-center justify-center gap-0.5 rounded-2xl border px-3 py-2 text-sm font-bold ${
                             active
                               ? "border-primary bg-primary/20 text-primary"
                               : "border-white/10 bg-secondary/60 text-foreground"
                           }`}
                         >
-                          {pm.name}
+                          <span>{pm.name}</span>
+                          {feeLabel && (
+                            <span className="rounded-full bg-warning/20 px-2 py-0.5 text-[10px] font-bold tabular-nums text-warning">
+                              Comisión {feeLabel}
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -381,7 +447,7 @@ export function CheckoutModal({
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="mb-1 block text-xs text-muted-foreground">
-                        Monto a cobrar
+                        Saldo a abonar (cuenta)
                       </label>
                       <input
                         type="number"
@@ -390,7 +456,6 @@ export function CheckoutModal({
                         value={payAmount}
                         onChange={(e) => {
                           setPayAmount(e.target.value);
-                          setCashTendered(e.target.value);
                         }}
                         className="w-full rounded-xl border border-white/15 bg-background/80 px-3.5 py-3 text-base font-bold tabular-nums text-foreground focus:border-primary focus:outline-none"
                       />
@@ -412,6 +477,28 @@ export function CheckoutModal({
                   </div>
                 )}
 
+                {remaining > 0.01 && feeCalc.feeAmount > 0 && (
+                  <div className="space-y-1.5 rounded-2xl border border-warning/40 bg-warning/10 p-3.5 text-xs tabular-nums">
+                    <div className="flex justify-between text-foreground/80">
+                      <span>Abono a la cuenta</span>
+                      <span className="font-semibold">{formatCOP(feeCalc.baseAmount)}</span>
+                    </div>
+                    <div className="flex justify-between text-warning">
+                      <span>
+                        Comisión {selectedMethod?.name}
+                        {selectedMethodFeeBadge ? ` (${selectedMethodFeeBadge})` : ""}
+                      </span>
+                      <span className="font-bold">+{formatCOP(feeCalc.feeAmount)}</span>
+                    </div>
+                    <div className="flex justify-between border-t border-warning/25 pt-1.5 text-sm font-bold text-foreground">
+                      <span>Total final a cobrar al cliente</span>
+                      <span className="text-base text-warning">
+                        {formatCOP(feeCalc.totalCharged)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 {remaining > 0.01 && selectedMethod?.countsAsPhysicalCash && (
                   <div className="space-y-2 rounded-2xl bg-secondary/40 p-3">
                     <div className="flex flex-wrap gap-2">
@@ -425,7 +512,7 @@ export function CheckoutModal({
                           }}
                           className="press-response rounded-xl bg-background/80 px-3 py-2 text-xs font-bold tabular-nums text-foreground ring-1 ring-white/10"
                         >
-                          {bill === remaining ? "Exacto" : formatCOP(bill)}
+                          {bill === targetBillBase ? "Exacto" : formatCOP(bill)}
                         </button>
                       ))}
                     </div>
@@ -447,7 +534,9 @@ export function CheckoutModal({
                   <CheckCircle2 className="h-5 w-5" />
                   {remaining <= 0.01
                     ? "Cerrar Cuenta Cortesía ($0)"
-                    : `Confirmar Pago ${formatCOP(numericPayAmount)} (${selectedMethod?.name})`}
+                    : feeCalc.feeAmount > 0
+                      ? `Confirmar Cobro ${formatCOP(feeCalc.totalCharged)} (${selectedMethod?.name})`
+                      : `Confirmar Pago ${formatCOP(numericPayAmount)} (${selectedMethod?.name})`}
                 </button>
               </>
             ) : mode === "courtesy" ? (
@@ -766,40 +855,171 @@ export function CheckoutModal({
               </div>
             ) : (
               <div className="space-y-3">
-                <div className="flex gap-2">
-                  <div className="relative flex-1">
-                    <Search className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-muted-foreground" />
+                {canUseWhitelist && (
+                  <div className="flex flex-wrap gap-2">
+                    <div className="relative min-w-48 flex-1">
+                      <Search className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-muted-foreground" />
+                      <input
+                        type="text"
+                        placeholder="Buscar en Lista Blanca por nombre, apodo o teléfono..."
+                        value={customerSearch}
+                        onChange={(e) => {
+                          setCustomerSearch(e.target.value);
+                          if (showBlacklistIncident) setShowBlacklistIncident(false);
+                        }}
+                        className="w-full rounded-xl border border-white/15 bg-background/80 py-3 pl-10 pr-4 text-base text-foreground focus:border-warning focus:outline-none sm:text-sm"
+                      />
+                    </div>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          haptics.tap();
+                          setQuickError(null);
+                          setShowBlacklistIncident(false);
+                          setQuickFullName((prev) => prev || customerSearch.trim());
+                          setQuickLimit((prev) =>
+                            prev || String(Math.max(200000, Math.ceil(remaining / 50000) * 50000)),
+                          );
+                          setShowQuickAddWhitelist((v) => !v);
+                        }}
+                        className={`press-response flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold ${
+                          showQuickAddWhitelist
+                            ? "bg-secondary text-foreground"
+                            : "bg-success/20 text-success ring-1 ring-success/40"
+                        }`}
+                      >
+                        <UserPlus className="h-4 w-4" />
+                        <span>+ Lista Blanca</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Registro de deuda sin pago directo a Lista Negra (Mesero / Cajero / Admin) */}
+                {(showBlacklistIncident || !canUseWhitelist) && (
+                  <div className="space-y-2.5 rounded-2xl border border-destructive/45 bg-destructive/10 p-3.5">
+                    <div className="flex items-start gap-2">
+                      <Ban className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+                      <div>
+                        <p className="text-xs font-bold text-destructive">
+                          Registrar deuda sin pago · Lista Negra
+                        </p>
+                        <p className="text-[11px] text-foreground/80">
+                          La persona quedará registrada en Lista Negra (no en Lista Blanca) con
+                          teléfono obligatorio y la deuda cargada a esta cuenta.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        placeholder="Nombre completo *"
+                        value={blFullName}
+                        onChange={(e) => setBlFullName(e.target.value)}
+                        className="rounded-xl border border-white/15 bg-background px-3 py-2 text-base sm:text-xs"
+                      />
+                      <input
+                        type="tel"
+                        placeholder="Teléfono obligatorio * (ej. 3001234567)"
+                        value={blPhone}
+                        onChange={(e) => setBlPhone(e.target.value)}
+                        className="rounded-xl border border-destructive/40 bg-background px-3 py-2 text-base font-semibold sm:text-xs"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Apodo (opcional)"
+                        value={blNickname}
+                        onChange={(e) => setBlNickname(e.target.value)}
+                        className="rounded-xl border border-white/15 bg-background px-3 py-2 text-base sm:text-xs"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={remaining}
+                        placeholder="Monto adeudado (COP)"
+                        value={blAmount}
+                        onChange={(e) => setBlAmount(e.target.value)}
+                        className="rounded-xl border border-white/15 bg-background px-3 py-2 text-base font-bold tabular-nums sm:text-xs"
+                      />
+                    </div>
                     <input
                       type="text"
-                      placeholder="Buscar cliente por nombre, apodo o teléfono..."
-                      value={customerSearch}
-                      onChange={(e) => setCustomerSearch(e.target.value)}
-                      className="w-full rounded-xl border border-white/15 bg-background/80 py-3 pl-10 pr-4 text-base text-foreground focus:border-warning focus:outline-none sm:text-sm"
+                      placeholder="Motivo / detalle de la deuda *"
+                      value={blReason}
+                      onChange={(e) => setBlReason(e.target.value)}
+                      className="w-full rounded-xl border border-white/15 bg-background px-3 py-2 text-base sm:text-xs"
                     />
+                    {blError && (
+                      <p className="text-xs font-semibold text-destructive">{blError}</p>
+                    )}
+                    <div className="flex justify-end gap-2">
+                      {canUseWhitelist && (
+                        <button
+                          type="button"
+                          onClick={() => setShowBlacklistIncident(false)}
+                          className="press-response rounded-xl bg-secondary px-3 py-2 text-xs font-semibold"
+                        >
+                          Volver a Lista Blanca
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busy || remaining <= 0.01}
+                        onClick={async () => {
+                          const nameTrim = blFullName.trim();
+                          const phoneTrim = blPhone.trim();
+                          const phoneDigits = phoneTrim.replace(/\D/g, "");
+                          const reasonTrim = blReason.trim();
+                          const amt = Math.min(remaining, Math.max(0, Number(blAmount) || 0));
+
+                          if (nameTrim.length < 2) {
+                            setBlError("Ingresa el nombre completo de la persona.");
+                            return;
+                          }
+                          if (phoneDigits.length < 7) {
+                            setBlError(
+                              "El teléfono es obligatorio (mínimo 7 dígitos) para registrar la deuda en Lista Negra.",
+                            );
+                            return;
+                          }
+                          if (reasonTrim.length < 3) {
+                            setBlError("Describe brevemente el motivo de la deuda.");
+                            return;
+                          }
+                          if (amt <= 0) {
+                            setBlError("El monto adeudado debe ser mayor a $0.");
+                            return;
+                          }
+
+                          setBlError(null);
+                          setBusy(true);
+                          try {
+                            await onRegisterBlacklistDebt({
+                              fullName: nameTrim,
+                              phone: phoneTrim,
+                              nickname: blNickname.trim() || undefined,
+                              reason: reasonTrim,
+                              amount: amt,
+                            });
+                            haptics.blocked();
+                          } catch (err) {
+                            setBlError(
+                              err instanceof Error
+                                ? err.message
+                                : "No se pudo registrar la deuda en Lista Negra.",
+                            );
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="press-response rounded-xl bg-destructive px-4 py-2 text-xs font-bold text-white disabled:opacity-50"
+                      >
+                        Registrar deuda en Lista Negra ({formatCOP(Math.min(remaining, Math.max(0, Number(blAmount) || 0)))})
+                      </button>
+                    </div>
                   </div>
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        haptics.tap();
-                        setQuickError(null);
-                        setQuickFullName((prev) => prev || customerSearch.trim());
-                        setQuickLimit((prev) =>
-                          prev || String(Math.max(200000, Math.ceil(remaining / 50000) * 50000)),
-                        );
-                        setShowQuickAddWhitelist((v) => !v);
-                      }}
-                      className={`press-response flex shrink-0 items-center gap-1.5 rounded-xl px-3 text-xs font-bold ${
-                        showQuickAddWhitelist
-                          ? "bg-secondary text-foreground"
-                          : "bg-success/20 text-success ring-1 ring-success/40"
-                      }`}
-                    >
-                      <UserPlus className="h-4 w-4" />
-                      <span className="hidden sm:inline">+ Lista Blanca</span>
-                    </button>
-                  )}
-                </div>
+                )}
 
                 {/* Alta instantánea en Lista Blanca solo para Admin */}
                 {isAdmin && showQuickAddWhitelist && (
@@ -854,15 +1074,27 @@ export function CheckoutModal({
                         type="button"
                         disabled={busy}
                         onClick={async () => {
-                          if (!quickFullName.trim()) {
+                          const normalizedQuick = quickFullName.trim().replace(/\s+/g, " ");
+                          if (!normalizedQuick) {
                             setQuickError("Escribe el nombre del cliente.");
+                            return;
+                          }
+                          const existingSameName = customers.find(
+                            (c) =>
+                              c.fullName.trim().replace(/\s+/g, " ").toLowerCase() ===
+                              normalizedQuick.toLowerCase(),
+                          );
+                          if (existingSameName) {
+                            setQuickError(
+                              `Ya existe un cliente registrado con el nombre "${existingSameName.fullName}". Selecciónalo en la lista o agrega apellido/apodo para diferenciarlo.`,
+                            );
                             return;
                           }
                           setQuickError(null);
                           setBusy(true);
                           try {
                             const created = await onQuickAddWhitelistCustomer({
-                              fullName: quickFullName.trim(),
+                              fullName: normalizedQuick,
                               nickname: quickNickname.trim() || undefined,
                               phone: quickPhone.trim() || undefined,
                               creditLimit: quickLimit.trim() ? Number(quickLimit) : null,
@@ -890,53 +1122,136 @@ export function CheckoutModal({
                   </div>
                 )}
 
-                <div className="max-h-44 space-y-2 overflow-y-auto pr-1">
-                  {filteredCustomers.map((c) => {
-                    const selected = c.id === selectedCustomerId;
-                    const badge =
-                      c.creditStatus === "whitelist_credit"
-                        ? { text: "Lista Blanca", cls: "bg-success/15 text-success" }
-                        : c.creditStatus === "blacklist_blocked"
-                          ? { text: "Lista Negra", cls: "bg-destructive/20 text-destructive" }
-                          : { text: "Estándar", cls: "bg-secondary text-muted-foreground" };
-                    return (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => {
-                          if (c.creditStatus === "blacklist_blocked") {
-                            haptics.blocked();
-                          } else {
-                            haptics.tap();
-                          }
-                          setSelectedCustomerId(c.id);
-                        }}
-                        className={`press-response flex w-full items-center justify-between rounded-2xl border p-3 text-left ${
-                          selected
-                            ? "border-warning bg-warning/10"
-                            : "border-white/10 bg-secondary/40"
-                        }`}
-                      >
-                        <div>
-                          <p className="text-sm font-bold text-foreground">
-                            {c.fullName} {c.nickname ? `("${c.nickname}")` : ""}
-                          </p>
-                          <p className="text-xs tabular-nums text-muted-foreground">
-                            Deuda actual: {formatCOP(c.currentDebt)}
-                            {c.creditLimit !== null && c.creditLimit !== undefined
-                              ? ` · Cupo: ${formatCOP(c.creditLimit)}`
-                              : ""}
-                          </p>
-                        </div>
-                        <span className={`rounded-full px-2.5 py-1 text-xs font-bold ${badge.cls}`}>
-                          {badge.text}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                {canUseWhitelist && !showBlacklistIncident && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-success">
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        Lista Blanca ({customers.filter((c) => c.creditStatus === "whitelist_credit").length} autorizados)
+                      </span>
+                      <span className="text-muted-foreground">
+                        Selecciona para fiar o busca abajo
+                      </span>
+                    </div>
+                    {filteredCustomers.length > 0 && (
+                      <div className="max-h-44 space-y-2 overflow-y-auto pr-1">
+                        {filteredCustomers.map((c) => {
+                          const selected = c.id === selectedCustomerId;
+                          const badge =
+                            c.creditStatus === "whitelist_credit"
+                              ? { text: "Lista Blanca", cls: "bg-success/15 text-success" }
+                              : c.creditStatus === "blacklist_blocked"
+                                ? { text: "Lista Negra", cls: "bg-destructive/20 text-destructive" }
+                                : { text: "Frecuente", cls: "bg-secondary text-muted-foreground" };
+                          return (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => {
+                                if (c.creditStatus === "blacklist_blocked") {
+                                  haptics.blocked();
+                                } else {
+                                  haptics.tap();
+                                }
+                                setSelectedCustomerId(c.id);
+                              }}
+                              className={`press-response flex w-full items-center justify-between rounded-2xl border p-3 text-left ${
+                                selected
+                                  ? "border-warning bg-warning/10"
+                                  : "border-white/10 bg-secondary/40"
+                              }`}
+                            >
+                              <div>
+                                <p className="text-sm font-bold text-foreground">
+                                  {c.fullName} {c.nickname ? `("${c.nickname}")` : ""}
+                                </p>
+                                <p className="text-xs tabular-nums text-muted-foreground">
+                                  {c.phone ? `Tel: ${c.phone} · ` : ""}
+                                  Deuda: {formatCOP(c.currentDebt)}
+                                  {c.creditStatus === "whitelist_credit" &&
+                                  c.creditLimit !== null &&
+                                  c.creditLimit !== undefined
+                                    ? ` · Cupo: ${formatCOP(c.creditLimit)}`
+                                    : ""}
+                                </p>
+                              </div>
+                              <span
+                                className={`rounded-full px-2.5 py-1 text-xs font-bold ${badge.cls}`}
+                              >
+                                {badge.text}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
 
-                {selectedCustomer && creditEval && (
+                    {/* Si no aparece en Lista Blanca -> acción contextual directa */}
+                    {(!hasWhitelistMatch || filteredCustomers.length === 0) ? (
+                      <div className="space-y-2.5 rounded-2xl border border-destructive/35 bg-destructive/10 p-3.5">
+                        <div className="flex items-start gap-2">
+                          <Ban className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+                          <div className="text-xs">
+                            <p className="font-bold text-foreground">
+                              {customerSearch.trim()
+                                ? `"${customerSearch.trim()}" no está en la Lista Blanca`
+                                : "No hay clientes registrados en Lista Blanca"}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-foreground/80">
+                              {isAdmin
+                                ? "Como Administrador puedes agregarlo a Lista Blanca si es cliente frecuente autorizado, o registrarlo en Lista Negra si no pudo pagar."
+                                : "Solo el Administrador registra clientes en Lista Blanca. Si esta persona no puede pagar, regístrala en Lista Negra con su teléfono obligatorio."}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                haptics.tap();
+                                setQuickError(null);
+                                setShowBlacklistIncident(false);
+                                setQuickFullName(customerSearch.trim());
+                                setQuickLimit("");
+                                setShowQuickAddWhitelist(true);
+                              }}
+                              className="press-response flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-success px-3 text-xs font-bold text-primary-foreground"
+                            >
+                              <UserPlus className="h-3.5 w-3.5" />
+                              Agregar a Lista Blanca
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openBlacklistFormWith()}
+                            className="press-response flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-destructive px-3 text-xs font-bold text-white"
+                          >
+                            <Ban className="h-3.5 w-3.5" />
+                            {customerSearch.trim()
+                              ? `Registrar "${customerSearch.trim()}" en Lista Negra`
+                              : "Registrar en Lista Negra (teléfono obligatorio)"}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-secondary/30 px-3 py-2">
+                        <span className="text-[11px] text-muted-foreground">
+                          ¿No encuentras a la persona en Lista Blanca?
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => openBlacklistFormWith()}
+                          className="press-response shrink-0 rounded-lg bg-destructive/20 px-2.5 py-1 text-[11px] font-bold text-destructive ring-1 ring-destructive/40"
+                        >
+                          Registrar en Lista Negra
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {canUseWhitelist && !showBlacklistIncident && selectedCustomer && creditEval && (
                   <div
                     className={`rounded-2xl border p-4 ${
                       creditEval.code === "APPROVED"
@@ -978,12 +1293,43 @@ export function CheckoutModal({
                         </button>
                       )}
                       {creditEval.code === "BLOCKED_BLACKLIST" && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setMode("pay")}
+                            className="press-response flex min-h-12 flex-1 items-center justify-center rounded-xl bg-primary px-4 text-sm font-bold text-primary-foreground"
+                          >
+                            Cambiar a Cobro de Contado
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openBlacklistFormWith({
+                                fullName: selectedCustomer.fullName,
+                                phone: selectedCustomer.phone ?? "",
+                                nickname: selectedCustomer.nickname ?? "",
+                              })
+                            }
+                            className="press-response flex min-h-12 items-center justify-center rounded-xl bg-destructive/20 px-3 text-xs font-bold text-destructive ring-1 ring-destructive/40"
+                          >
+                            No pudo pagar · Sumar deuda
+                          </button>
+                        </>
+                      )}
+                      {creditEval.code === "NOT_AUTHORIZED_STANDARD" && !isAdmin && (
                         <button
                           type="button"
-                          onClick={() => setMode("pay")}
-                          className="press-response flex min-h-12 flex-1 items-center justify-center rounded-xl bg-primary px-4 text-sm font-bold text-primary-foreground"
+                          onClick={() =>
+                            openBlacklistFormWith({
+                              fullName: selectedCustomer.fullName,
+                              phone: selectedCustomer.phone ?? "",
+                              nickname: selectedCustomer.nickname ?? "",
+                            })
+                          }
+                          className="press-response flex min-h-12 flex-1 items-center justify-center gap-1.5 rounded-xl bg-destructive px-4 text-xs font-bold text-white"
                         >
-                          Cambiar a Cobro de Contado
+                          <Ban className="h-4 w-4" />
+                          No está en Lista Blanca · Registrar deuda en Lista Negra
                         </button>
                       )}
                       {creditEval.code === "EXCEEDS_CREDIT_LIMIT" &&

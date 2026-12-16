@@ -92,6 +92,18 @@ export function TablesPosView({
   const [subLabelDraft, setSubLabelDraft] = useState("");
   const [subDescDraft, setSubDescDraft] = useState("");
   const [receipt, setReceipt] = useState<DigitalReceiptData | null>(null);
+  const [expandedCombosByProduct, setExpandedCombosByProduct] = useState<Record<string, boolean>>({});
+  const [expandedPromosByProduct, setExpandedPromosByProduct] = useState<Record<string, boolean>>({});
+
+  const toggleProductCombos = (productId: string) => {
+    haptics.tap();
+    setExpandedCombosByProduct((prev) => ({ ...prev, [productId]: !prev[productId] }));
+  };
+
+  const toggleProductPromos = (productId: string) => {
+    haptics.tap();
+    setExpandedPromosByProduct((prev) => ({ ...prev, [productId]: !prev[productId] }));
+  };
 
   const { isoDay, hhmm, yyyymmdd } = getCurrentIsoDayAndTime(store.branch?.timezone);
 
@@ -227,7 +239,7 @@ export function TablesPosView({
       })
       .map((product) => {
         const presList = store.presentations
-          .filter((pr) => pr.menuProductId === product.id)
+          .filter((pr) => pr.menuProductId === product.id && pr.isAvailable)
           .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
           .map((presentation) => {
             const availability = evaluatePresentationAvailability({
@@ -246,6 +258,7 @@ export function TablesPosView({
                   menuProductId: product.id,
                   presentationId: presentation.id,
                   presentationGroup: presentation.presentationGroup,
+                  presentationName: presentation.name,
                   unitPrice: presentation.salePrice,
                   rules: store.promotionRules,
                   isoDayOfWeek: isoDay,
@@ -1671,168 +1684,279 @@ export function TablesPosView({
                               </button>
 
                               {/* Botones rápidos de Promoción 1 toque (2x1, 3x2, promos de hoy) */}
-                              {!disabled && quickOffers.length > 0 && (
-                                <div className="space-y-1.5">
-                                  {quickOffers.map((offer) => {
-                                    const canFulfill =
-                                      availability.maxServings === null ||
-                                      availability.maxServings >= offer.bundleQty;
-                                    const appliedCount =
-                                      promoLinesByKey.get(`${presentation.id}:${offer.rule.id}`) ??
-                                      0;
-                                    return (
-                                      <button
-                                        key={offer.rule.id}
-                                        type="button"
-                                        disabled={!canFulfill}
-                                        onClick={() => {
-                                          if (!canFulfill) {
-                                            haptics.blocked();
-                                            return;
-                                          }
-                                          void handleTapPresentation(
-                                            product,
-                                            presentation,
-                                            offer.bundleQty,
-                                            offer.rule.id,
-                                          );
-                                        }}
-                                        className={`press-response flex min-h-12 w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-left transition ${
-                                          !canFulfill
-                                            ? "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
-                                            : appliedCount > 0
-                                              ? "border-success/65 bg-success/18"
-                                              : "border-success/40 bg-success/10 hover:bg-success/16"
-                                        }`}
-                                      >
-                                        <div className="flex min-w-0 items-center gap-2">
-                                          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-success/20 text-success">
-                                            <Sparkles className="h-3.5 w-3.5" />
-                                          </span>
-                                          <div className="min-w-0">
-                                            <p className="flex items-center gap-1.5 text-xs font-bold text-success">
-                                              <span>
-                                                +{offer.bundleQty} · {offer.shortBadge}
+                              {!disabled &&
+                                quickOffers.length > 0 &&
+                                (() => {
+                                  const shouldCollapse = quickOffers.length > 2;
+                                  const isExpanded =
+                                    !shouldCollapse || Boolean(expandedPromosByProduct[product.id]);
+                                  const totalPromoInCart = quickOffers.reduce(
+                                    (sum, offer) =>
+                                      sum +
+                                      (promoLinesByKey.get(`${presentation.id}:${offer.rule.id}`) ??
+                                        0),
+                                    0,
+                                  );
+                                  return (
+                                    <div className="space-y-1.5">
+                                      {shouldCollapse && (
+                                        <button
+                                          type="button"
+                                          aria-expanded={isExpanded}
+                                          onClick={() => toggleProductPromos(product.id)}
+                                          className={`press-response flex min-h-10 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left text-xs font-bold transition ${
+                                            isExpanded || totalPromoInCart > 0
+                                              ? "border-success/60 bg-success/16 text-success"
+                                              : "border-success/35 bg-success/10 text-success hover:bg-success/16"
+                                          }`}
+                                        >
+                                          <span className="flex min-w-0 items-center gap-1.5">
+                                            <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                                            <span>Promos ({quickOffers.length})</span>
+                                            {totalPromoInCart > 0 && (
+                                              <span className="rounded-full bg-success px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
+                                                ×{totalPromoInCart}
                                               </span>
-                                              {appliedCount > 0 && (
-                                                <span className="rounded-full bg-success px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
-                                                  ×{appliedCount}
+                                            )}
+                                          </span>
+                                          <span className="flex shrink-0 items-center gap-1 text-[11px] font-semibold">
+                                            {isExpanded ? "Ocultar" : "Ver todas"}
+                                            <ChevronDown
+                                              className={`h-3.5 w-3.5 transition-transform ${
+                                                isExpanded ? "rotate-180" : ""
+                                              }`}
+                                            />
+                                          </span>
+                                        </button>
+                                      )}
+                                      {isExpanded &&
+                                        quickOffers.map((offer) => {
+                                          const canFulfill =
+                                            availability.maxServings === null ||
+                                            availability.maxServings >= offer.bundleQty;
+                                          const appliedCount =
+                                            promoLinesByKey.get(
+                                              `${presentation.id}:${offer.rule.id}`,
+                                            ) ?? 0;
+                                          return (
+                                            <button
+                                              key={offer.rule.id}
+                                              type="button"
+                                              disabled={!canFulfill}
+                                              onClick={() => {
+                                                if (!canFulfill) {
+                                                  haptics.blocked();
+                                                  return;
+                                                }
+                                                void handleTapPresentation(
+                                                  product,
+                                                  presentation,
+                                                  offer.bundleQty,
+                                                  offer.rule.id,
+                                                );
+                                              }}
+                                              className={`press-response flex min-h-12 w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-left transition ${
+                                                !canFulfill
+                                                  ? "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
+                                                  : appliedCount > 0
+                                                    ? "border-success/65 bg-success/18"
+                                                    : "border-success/40 bg-success/10 hover:bg-success/16"
+                                              }`}
+                                            >
+                                              <div className="flex min-w-0 items-center gap-2">
+                                                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-success/20 text-success">
+                                                  <Sparkles className="h-3.5 w-3.5" />
                                                 </span>
-                                              )}
-                                            </p>
-                                            <p className="truncate text-[11px] text-muted-foreground">
-                                              {offer.rule.name}
-                                            </p>
-                                          </div>
-                                        </div>
+                                                <div className="min-w-0">
+                                                  <p className="flex items-center gap-1.5 text-xs font-bold text-success">
+                                                    <span>
+                                                      +{offer.bundleQty} · {offer.shortBadge}
+                                                    </span>
+                                                    {appliedCount > 0 && (
+                                                      <span className="rounded-full bg-success px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
+                                                        ×{appliedCount}
+                                                      </span>
+                                                    )}
+                                                  </p>
+                                                  <p className="truncate text-[11px] text-muted-foreground">
+                                                    {offer.rule.name}
+                                                  </p>
+                                                </div>
+                                              </div>
 
-                                        <div className="shrink-0 text-right tabular-nums">
-                                          {canFulfill ? (
-                                            <>
-                                              <p className="text-sm font-bold text-success">
-                                                {formatCOP(offer.promoTotal)}
-                                              </p>
-                                              <p className="text-[10px] text-muted-foreground line-through">
-                                                {formatCOP(offer.regularTotal)}
-                                              </p>
-                                            </>
-                                          ) : (
-                                            <span className="rounded bg-destructive/20 px-1.5 py-0.5 text-[10px] font-bold text-destructive">
-                                              Stock insuf.
-                                            </span>
-                                          )}
-                                        </div>
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
+                                              <div className="shrink-0 text-right tabular-nums">
+                                                {canFulfill ? (
+                                                  <>
+                                                    <p className="text-sm font-bold text-success">
+                                                      {formatCOP(offer.promoTotal)}
+                                                    </p>
+                                                    <p className="text-[10px] text-muted-foreground line-through">
+                                                      {formatCOP(offer.regularTotal)}
+                                                    </p>
+                                                  </>
+                                                ) : (
+                                                  <span className="rounded bg-destructive/20 px-1.5 py-0.5 text-[10px] font-bold text-destructive">
+                                                    Stock insuf.
+                                                  </span>
+                                                )}
+                                              </div>
+                                            </button>
+                                          );
+                                        })}
+                                    </div>
+                                  );
+                                })()}
 
                               {/* Combos unificados (aliado y/o alimento de la casa) dentro de esta tarjeta */}
-                              {singleEntry.comboOffers.length > 0 && (
-                                <div className="space-y-1.5 border-t border-white/10 pt-2">
-                                  {singleEntry.comboOffers.map((offer) => {
-                                    const baseQty = Math.max(1, offer.template.baseQuantity ?? 1);
-                                    const canSellCombo = !disabled && offer.canFulfill;
-                                    const comboInCartQty =
-                                      comboQtyByKey.get(
+                              {singleEntry.comboOffers.length > 0 &&
+                                (() => {
+                                  const shouldCollapse = singleEntry.comboOffers.length > 2;
+                                  const isExpanded =
+                                    !shouldCollapse || Boolean(expandedCombosByProduct[product.id]);
+                                  const totalComboInCart = singleEntry.comboOffers.reduce(
+                                    (sum, offer) =>
+                                      sum +
+                                      (comboQtyByKey.get(
                                         `${presentation.id}:Combo: ${offer.template.name}`,
-                                      ) ?? 0;
-                                    const houseSummary =
-                                      offer.template.fixedRecipes && offer.template.fixedRecipes.length > 0
-                                        ? offer.template.fixedRecipes
-                                            .map((r) => `${r.displayQuantity} ${r.displayUnit} ${r.itemName ?? ""}`.trim())
-                                            .join(" + ")
-                                        : null;
-                                    return (
-                                      <button
-                                        key={`${presentation.id}:combo:${offer.template.id}`}
-                                        type="button"
-                                        disabled={!canSellCombo}
-                                        onClick={() => {
-                                          if (!canSellCombo) {
-                                            haptics.blocked();
-                                            return;
-                                          }
-                                          void handleTapPresentation(
-                                            product,
-                                            presentation,
+                                      ) ?? 0),
+                                    0,
+                                  );
+                                  return (
+                                    <div className="space-y-1.5 border-t border-white/10 pt-2">
+                                      {shouldCollapse && (
+                                        <button
+                                          type="button"
+                                          aria-expanded={isExpanded}
+                                          onClick={() => toggleProductCombos(product.id)}
+                                          className={`press-response flex min-h-10 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left text-xs font-bold transition ${
+                                            isExpanded || totalComboInCart > 0
+                                              ? "border-warning/65 bg-warning/18 text-warning"
+                                              : "border-warning/35 bg-warning/10 text-warning hover:bg-warning/18"
+                                          }`}
+                                        >
+                                          <span className="flex min-w-0 items-center gap-1.5">
+                                            <Layers className="h-3.5 w-3.5 shrink-0" />
+                                            <span>Combos ({singleEntry.comboOffers.length})</span>
+                                            {totalComboInCart > 0 && (
+                                              <span className="rounded-full bg-warning px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
+                                                ×{totalComboInCart}
+                                              </span>
+                                            )}
+                                          </span>
+                                          <span className="flex shrink-0 items-center gap-1 text-[11px] font-semibold">
+                                            {isExpanded ? "Ocultar" : "Ver todos"}
+                                            <ChevronDown
+                                              className={`h-3.5 w-3.5 transition-transform ${
+                                                isExpanded ? "rotate-180" : ""
+                                              }`}
+                                            />
+                                          </span>
+                                        </button>
+                                      )}
+                                      {isExpanded &&
+                                        singleEntry.comboOffers.map((offer) => {
+                                          const baseQty = Math.max(
                                             1,
-                                            null,
-                                            offer.template,
+                                            offer.template.baseQuantity ?? 1,
                                           );
-                                        }}
-                                        className={`press-response flex min-h-11 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left transition ${
-                                          !canSellCombo
-                                            ? "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
-                                            : comboInCartQty > 0
-                                              ? "border-warning bg-warning/20"
-                                              : "border-warning/40 bg-warning/10 hover:bg-warning/18"
-                                        }`}
-                                      >
-                                        <div className="flex min-w-0 items-center gap-2">
-                                          <Layers className="h-3.5 w-3.5 shrink-0 text-warning" />
-                                          <div className="min-w-0">
-                                            <p className="flex items-center gap-1.5 truncate text-xs font-bold text-warning">
-                                              <span className="rounded bg-warning/20 px-1 py-0.5 text-[9px] uppercase">
-                                                Combo
-                                              </span>
-                                              <span className="truncate">
-                                                {formatComboDisplayLabel(
+                                          const canSellCombo = !disabled && offer.canFulfill;
+                                          const comboInCartQty =
+                                            comboQtyByKey.get(
+                                              `${presentation.id}:Combo: ${offer.template.name}`,
+                                            ) ?? 0;
+                                          const houseSummary =
+                                            offer.template.fixedRecipes &&
+                                            offer.template.fixedRecipes.length > 0
+                                              ? offer.template.fixedRecipes
+                                                  .map((r) =>
+                                                    `${r.displayQuantity} ${r.displayUnit} ${r.itemName ?? ""}`.trim(),
+                                                  )
+                                                  .join(" + ")
+                                              : null;
+                                          return (
+                                            <button
+                                              key={`${presentation.id}:combo:${offer.template.id}`}
+                                              type="button"
+                                              disabled={!canSellCombo}
+                                              onClick={() => {
+                                                if (!canSellCombo) {
+                                                  haptics.blocked();
+                                                  return;
+                                                }
+                                                void handleTapPresentation(
+                                                  product,
+                                                  presentation,
+                                                  1,
+                                                  null,
                                                   offer.template,
-                                                  presentation.shortLabel ?? presentation.name,
-                                                )}
+                                                );
+                                              }}
+                                              className={`press-response flex min-h-11 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left transition ${
+                                                !canSellCombo
+                                                  ? "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
+                                                  : comboInCartQty > 0
+                                                    ? "border-warning bg-warning/20"
+                                                    : "border-warning/40 bg-warning/10 hover:bg-warning/18"
+                                              }`}
+                                            >
+                                              <div className="flex min-w-0 items-center gap-2">
+                                                <Layers className="h-3.5 w-3.5 shrink-0 text-warning" />
+                                                <div className="min-w-0">
+                                                  <p className="flex items-center gap-1.5 truncate text-xs font-bold text-warning">
+                                                    <span className="rounded bg-warning/20 px-1 py-0.5 text-[9px] uppercase">
+                                                      Combo
+                                                    </span>
+                                                    {(offer.template.eventTag?.trim() ||
+                                                      offer.template.validFrom ||
+                                                      offer.template.validUntil) && (
+                                                      <span className="rounded bg-accent/20 px-1 py-0.5 text-[9px] font-bold text-accent">
+                                                        {offer.template.eventTag?.trim() || "Evento"}
+                                                      </span>
+                                                    )}
+                                                    <span className="truncate">
+                                                      {formatComboDisplayLabel(
+                                                        offer.template,
+                                                        presentation.shortLabel ??
+                                                          presentation.name,
+                                                      )}
+                                                    </span>
+                                                    {comboInCartQty > 0 && (
+                                                      <span className="rounded-full bg-warning px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
+                                                        ×{comboInCartQty}
+                                                      </span>
+                                                    )}
+                                                  </p>
+                                                  <p className="truncate text-[10px] text-muted-foreground">
+                                                    {!canSellCombo
+                                                      ? offer.insufficientReason ?? "Agotado"
+                                                      : [
+                                                          offer.template.shortLabel?.trim()
+                                                            ? `${baseQty > 1 ? `${baseQty}× ` : ""}${presentation.shortLabel ?? presentation.name} + ${offer.template.name}`
+                                                            : null,
+                                                          `Descuenta ${product.name}`,
+                                                          offer.allyName
+                                                            ? `Aliado: ${offer.allyName}`
+                                                            : null,
+                                                          houseSummary
+                                                            ? `Casa: ${houseSummary}`
+                                                            : null,
+                                                        ]
+                                                          .filter(Boolean)
+                                                          .join(" · ")}
+                                                  </p>
+                                                </div>
+                                              </div>
+                                              <span className="shrink-0 text-xs font-bold tabular-nums text-warning">
+                                                {canSellCombo
+                                                  ? formatCOP(offer.finalPrice)
+                                                  : "Agotado"}
                                               </span>
-                                              {comboInCartQty > 0 && (
-                                                <span className="rounded-full bg-warning px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
-                                                  ×{comboInCartQty}
-                                                </span>
-                                              )}
-                                            </p>
-                                            <p className="truncate text-[10px] text-muted-foreground">
-                                              {!canSellCombo
-                                                ? offer.insufficientReason ?? "Agotado"
-                                                : [
-                                                    offer.template.shortLabel?.trim()
-                                                      ? `${baseQty > 1 ? `${baseQty}× ` : ""}${presentation.shortLabel ?? presentation.name} + ${offer.template.name}`
-                                                      : null,
-                                                    `Descuenta ${product.name}`,
-                                                    offer.allyName ? `Aliado: ${offer.allyName}` : null,
-                                                    houseSummary ? `Casa: ${houseSummary}` : null,
-                                                  ]
-                                                    .filter(Boolean)
-                                                    .join(" · ")}
-                                            </p>
-                                          </div>
-                                        </div>
-                                        <span className="shrink-0 text-xs font-bold tabular-nums text-warning">
-                                          {canSellCombo ? formatCOP(offer.finalPrice) : "Agotado"}
-                                        </span>
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
+                                            </button>
+                                          );
+                                        })}
+                                    </div>
+                                  );
+                                })()}
                             </div>
                           );
                         })()
@@ -1917,89 +2041,144 @@ export function TablesPosView({
                               entry.comboOffers.map((offer) => ({ entry, offer })),
                             );
                             if (comboRows.length === 0) return null;
+                            const shouldCollapse = comboRows.length > 2;
+                            const isExpanded =
+                              !shouldCollapse || Boolean(expandedCombosByProduct[product.id]);
+                            const totalComboInCart = comboRows.reduce(
+                              (sum, { entry, offer }) =>
+                                sum +
+                                (comboQtyByKey.get(
+                                  `${entry.presentation.id}:Combo: ${offer.template.name}`,
+                                ) ?? 0),
+                              0,
+                            );
                             return (
                               <div className="space-y-1.5 border-t border-white/10 pt-2">
-                                {comboRows.map(({ entry, offer }) => {
-                                  const baseQty = Math.max(1, offer.template.baseQuantity ?? 1);
-                                  const canSellCombo = entry.availability.available && offer.canFulfill;
-                                  const comboInCartQty =
-                                    comboQtyByKey.get(
-                                      `${entry.presentation.id}:Combo: ${offer.template.name}`,
-                                    ) ?? 0;
-                                  const houseSummary =
-                                    offer.template.fixedRecipes && offer.template.fixedRecipes.length > 0
-                                      ? offer.template.fixedRecipes
-                                          .map((r) => `${r.displayQuantity} ${r.displayUnit} ${r.itemName ?? ""}`.trim())
-                                          .join(" + ")
-                                      : null;
-                                  return (
-                                    <button
-                                      key={`${entry.presentation.id}:combo:${offer.template.id}`}
-                                      type="button"
-                                      disabled={!canSellCombo}
-                                      onClick={() => {
-                                        if (!canSellCombo) {
-                                          haptics.blocked();
-                                          return;
-                                        }
-                                        void handleTapPresentation(
-                                          product,
-                                          entry.presentation,
-                                          1,
-                                          null,
-                                          offer.template,
-                                        );
-                                      }}
-                                      className={`press-response flex min-h-11 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left transition ${
-                                        !canSellCombo
-                                          ? "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
-                                          : comboInCartQty > 0
-                                            ? "border-warning bg-warning/20"
-                                            : "border-warning/40 bg-warning/10 hover:bg-warning/18"
-                                      }`}
-                                    >
-                                      <div className="flex min-w-0 items-center gap-2">
-                                        <Layers className="h-3.5 w-3.5 shrink-0 text-warning" />
-                                        <div className="min-w-0">
-                                          <p className="flex items-center gap-1.5 truncate text-xs font-bold text-warning">
-                                            <span className="rounded bg-warning/20 px-1 py-0.5 text-[9px] uppercase">
-                                              Combo
-                                            </span>
-                                            <span className="truncate">
-                                              {formatComboDisplayLabel(
-                                                offer.template,
-                                                entry.presentation.shortLabel ??
-                                                  entry.presentation.name,
-                                              )}
-                                            </span>
-                                            {comboInCartQty > 0 && (
-                                              <span className="rounded-full bg-warning px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
-                                                ×{comboInCartQty}
+                                {shouldCollapse && (
+                                  <button
+                                    type="button"
+                                    aria-expanded={isExpanded}
+                                    onClick={() => toggleProductCombos(product.id)}
+                                    className={`press-response flex min-h-10 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left text-xs font-bold transition ${
+                                      isExpanded || totalComboInCart > 0
+                                        ? "border-warning/65 bg-warning/18 text-warning"
+                                        : "border-warning/35 bg-warning/10 text-warning hover:bg-warning/18"
+                                    }`}
+                                  >
+                                    <span className="flex min-w-0 items-center gap-1.5">
+                                      <Layers className="h-3.5 w-3.5 shrink-0" />
+                                      <span>Combos ({comboRows.length})</span>
+                                      {totalComboInCart > 0 && (
+                                        <span className="rounded-full bg-warning px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
+                                          ×{totalComboInCart}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span className="flex shrink-0 items-center gap-1 text-[11px] font-semibold">
+                                      {isExpanded ? "Ocultar" : "Ver todos"}
+                                      <ChevronDown
+                                        className={`h-3.5 w-3.5 transition-transform ${
+                                          isExpanded ? "rotate-180" : ""
+                                        }`}
+                                      />
+                                    </span>
+                                  </button>
+                                )}
+                                {isExpanded &&
+                                  comboRows.map(({ entry, offer }) => {
+                                    const baseQty = Math.max(1, offer.template.baseQuantity ?? 1);
+                                    const canSellCombo =
+                                      entry.availability.available && offer.canFulfill;
+                                    const comboInCartQty =
+                                      comboQtyByKey.get(
+                                        `${entry.presentation.id}:Combo: ${offer.template.name}`,
+                                      ) ?? 0;
+                                    const houseSummary =
+                                      offer.template.fixedRecipes &&
+                                      offer.template.fixedRecipes.length > 0
+                                        ? offer.template.fixedRecipes
+                                            .map((r) =>
+                                              `${r.displayQuantity} ${r.displayUnit} ${r.itemName ?? ""}`.trim(),
+                                            )
+                                            .join(" + ")
+                                        : null;
+                                    return (
+                                      <button
+                                        key={`${entry.presentation.id}:combo:${offer.template.id}`}
+                                        type="button"
+                                        disabled={!canSellCombo}
+                                        onClick={() => {
+                                          if (!canSellCombo) {
+                                            haptics.blocked();
+                                            return;
+                                          }
+                                          void handleTapPresentation(
+                                            product,
+                                            entry.presentation,
+                                            1,
+                                            null,
+                                            offer.template,
+                                          );
+                                        }}
+                                        className={`press-response flex min-h-11 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left transition ${
+                                          !canSellCombo
+                                            ? "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
+                                            : comboInCartQty > 0
+                                              ? "border-warning bg-warning/20"
+                                              : "border-warning/40 bg-warning/10 hover:bg-warning/18"
+                                        }`}
+                                      >
+                                        <div className="flex min-w-0 items-center gap-2">
+                                          <Layers className="h-3.5 w-3.5 shrink-0 text-warning" />
+                                          <div className="min-w-0">
+                                            <p className="flex items-center gap-1.5 truncate text-xs font-bold text-warning">
+                                              <span className="rounded bg-warning/20 px-1 py-0.5 text-[9px] uppercase">
+                                                Combo
                                               </span>
-                                            )}
-                                          </p>
-                                          <p className="truncate text-[10px] text-muted-foreground">
-                                            {!canSellCombo
-                                              ? offer.insufficientReason ?? "Agotado"
-                                              : [
-                                                  offer.template.shortLabel?.trim()
-                                                    ? `${baseQty > 1 ? `${baseQty}× ` : ""}${entry.presentation.shortLabel ?? entry.presentation.name} + ${offer.template.name}`
-                                                    : null,
-                                                  `Descuenta ${product.name}`,
-                                                  offer.allyName ? `Aliado: ${offer.allyName}` : null,
-                                                  houseSummary ? `Casa: ${houseSummary}` : null,
-                                                ]
-                                                  .filter(Boolean)
-                                                  .join(" · ")}
-                                          </p>
+                                              {(offer.template.eventTag?.trim() ||
+                                                offer.template.validFrom ||
+                                                offer.template.validUntil) && (
+                                                <span className="rounded bg-accent/20 px-1 py-0.5 text-[9px] font-bold text-accent">
+                                                  {offer.template.eventTag?.trim() || "Evento"}
+                                                </span>
+                                              )}
+                                              <span className="truncate">
+                                                {formatComboDisplayLabel(
+                                                  offer.template,
+                                                  entry.presentation.shortLabel ??
+                                                    entry.presentation.name,
+                                                )}
+                                              </span>
+                                              {comboInCartQty > 0 && (
+                                                <span className="rounded-full bg-warning px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
+                                                  ×{comboInCartQty}
+                                                </span>
+                                              )}
+                                            </p>
+                                            <p className="truncate text-[10px] text-muted-foreground">
+                                              {!canSellCombo
+                                                ? offer.insufficientReason ?? "Agotado"
+                                                : [
+                                                    offer.template.shortLabel?.trim()
+                                                      ? `${baseQty > 1 ? `${baseQty}× ` : ""}${entry.presentation.shortLabel ?? entry.presentation.name} + ${offer.template.name}`
+                                                      : null,
+                                                    `Descuenta ${product.name}`,
+                                                    offer.allyName
+                                                      ? `Aliado: ${offer.allyName}`
+                                                      : null,
+                                                    houseSummary ? `Casa: ${houseSummary}` : null,
+                                                  ]
+                                                    .filter(Boolean)
+                                                    .join(" · ")}
+                                            </p>
+                                          </div>
                                         </div>
-                                      </div>
-                                      <span className="shrink-0 text-xs font-bold tabular-nums text-warning">
-                                        {canSellCombo ? formatCOP(offer.finalPrice) : "Agotado"}
-                                      </span>
-                                    </button>
-                                  );
-                                })}
+                                        <span className="shrink-0 text-xs font-bold tabular-nums text-warning">
+                                          {canSellCombo ? formatCOP(offer.finalPrice) : "Agotado"}
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
                               </div>
                             );
                           })()}
@@ -2012,82 +2191,123 @@ export function TablesPosView({
                                 : [],
                             );
                             if (quickRows.length === 0) return null;
+                            const shouldCollapse = quickRows.length > 2;
+                            const isExpanded =
+                              !shouldCollapse || Boolean(expandedPromosByProduct[product.id]);
+                            const totalPromoInCart = quickRows.reduce(
+                              (sum, { entry, offer }) =>
+                                sum +
+                                (promoLinesByKey.get(`${entry.presentation.id}:${offer.rule.id}`) ??
+                                  0),
+                              0,
+                            );
                             return (
                               <div className="space-y-1.5 border-t border-white/10 pt-2">
-                                {quickRows.map(({ entry, offer }) => {
-                                  const canFulfill =
-                                    entry.availability.maxServings === null ||
-                                    entry.availability.maxServings >= offer.bundleQty;
-                                  const appliedCount =
-                                    promoLinesByKey.get(
-                                      `${entry.presentation.id}:${offer.rule.id}`,
-                                    ) ?? 0;
-                                  return (
-                                    <button
-                                      key={`${entry.presentation.id}:${offer.rule.id}`}
-                                      type="button"
-                                      disabled={!canFulfill}
-                                      onClick={() => {
-                                        if (!canFulfill) {
-                                          haptics.blocked();
-                                          return;
-                                        }
-                                        void handleTapPresentation(
-                                          product,
-                                          entry.presentation,
-                                          offer.bundleQty,
-                                          offer.rule.id,
-                                        );
-                                      }}
-                                      className={`press-response flex min-h-11 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left transition ${
-                                        !canFulfill
-                                          ? "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
-                                          : appliedCount > 0
-                                            ? "border-success/65 bg-success/18"
-                                            : "border-success/40 bg-success/10 hover:bg-success/16"
-                                      }`}
-                                    >
-                                      <div className="flex min-w-0 items-center gap-2">
-                                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-success" />
-                                        <div className="min-w-0">
-                                          <p className="flex items-center gap-1.5 truncate text-xs font-bold text-success">
-                                            <span>
-                                              +{offer.bundleQty}{" "}
-                                              {entry.presentation.shortLabel ??
-                                                entry.presentation.name}{" "}
-                                              · {offer.shortBadge}
-                                            </span>
-                                            {appliedCount > 0 && (
-                                              <span className="rounded-full bg-success px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
-                                                ×{appliedCount}
+                                {shouldCollapse && (
+                                  <button
+                                    type="button"
+                                    aria-expanded={isExpanded}
+                                    onClick={() => toggleProductPromos(product.id)}
+                                    className={`press-response flex min-h-10 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left text-xs font-bold transition ${
+                                      isExpanded || totalPromoInCart > 0
+                                        ? "border-success/60 bg-success/16 text-success"
+                                        : "border-success/35 bg-success/10 text-success hover:bg-success/16"
+                                    }`}
+                                  >
+                                    <span className="flex min-w-0 items-center gap-1.5">
+                                      <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                                      <span>Promos ({quickRows.length})</span>
+                                      {totalPromoInCart > 0 && (
+                                        <span className="rounded-full bg-success px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
+                                          ×{totalPromoInCart}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span className="flex shrink-0 items-center gap-1 text-[11px] font-semibold">
+                                      {isExpanded ? "Ocultar" : "Ver todas"}
+                                      <ChevronDown
+                                        className={`h-3.5 w-3.5 transition-transform ${
+                                          isExpanded ? "rotate-180" : ""
+                                        }`}
+                                      />
+                                    </span>
+                                  </button>
+                                )}
+                                {isExpanded &&
+                                  quickRows.map(({ entry, offer }) => {
+                                    const canFulfill =
+                                      entry.availability.maxServings === null ||
+                                      entry.availability.maxServings >= offer.bundleQty;
+                                    const appliedCount =
+                                      promoLinesByKey.get(
+                                        `${entry.presentation.id}:${offer.rule.id}`,
+                                      ) ?? 0;
+                                    return (
+                                      <button
+                                        key={`${entry.presentation.id}:${offer.rule.id}`}
+                                        type="button"
+                                        disabled={!canFulfill}
+                                        onClick={() => {
+                                          if (!canFulfill) {
+                                            haptics.blocked();
+                                            return;
+                                          }
+                                          void handleTapPresentation(
+                                            product,
+                                            entry.presentation,
+                                            offer.bundleQty,
+                                            offer.rule.id,
+                                          );
+                                        }}
+                                        className={`press-response flex min-h-11 w-full items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-left transition ${
+                                          !canFulfill
+                                            ? "cursor-not-allowed border-white/10 bg-secondary/40 opacity-50"
+                                            : appliedCount > 0
+                                              ? "border-success/65 bg-success/18"
+                                              : "border-success/40 bg-success/10 hover:bg-success/16"
+                                        }`}
+                                      >
+                                        <div className="flex min-w-0 items-center gap-2">
+                                          <Sparkles className="h-3.5 w-3.5 shrink-0 text-success" />
+                                          <div className="min-w-0">
+                                            <p className="flex items-center gap-1.5 truncate text-xs font-bold text-success">
+                                              <span>
+                                                +{offer.bundleQty}{" "}
+                                                {entry.presentation.shortLabel ??
+                                                  entry.presentation.name}{" "}
+                                                · {offer.shortBadge}
                                               </span>
-                                            )}
-                                          </p>
-                                          <p className="truncate text-[10px] text-muted-foreground">
-                                            {offer.rule.name}
-                                          </p>
+                                              {appliedCount > 0 && (
+                                                <span className="rounded-full bg-success px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-foreground">
+                                                  ×{appliedCount}
+                                                </span>
+                                              )}
+                                            </p>
+                                            <p className="truncate text-[10px] text-muted-foreground">
+                                              {offer.rule.name}
+                                            </p>
+                                          </div>
                                         </div>
-                                      </div>
 
-                                      <div className="shrink-0 text-right tabular-nums">
-                                        {canFulfill ? (
-                                          <>
-                                            <p className="text-xs font-bold text-success">
-                                              {formatCOP(offer.promoTotal)}
-                                            </p>
-                                            <p className="text-[10px] text-muted-foreground line-through">
-                                              {formatCOP(offer.regularTotal)}
-                                            </p>
-                                          </>
-                                        ) : (
-                                          <span className="rounded bg-destructive/20 px-1.5 py-0.5 text-[10px] font-bold text-destructive">
-                                            Stock insuf.
-                                          </span>
-                                        )}
-                                      </div>
-                                    </button>
-                                  );
-                                })}
+                                        <div className="shrink-0 text-right tabular-nums">
+                                          {canFulfill ? (
+                                            <>
+                                              <p className="text-xs font-bold text-success">
+                                                {formatCOP(offer.promoTotal)}
+                                              </p>
+                                              <p className="text-[10px] text-muted-foreground line-through">
+                                                {formatCOP(offer.regularTotal)}
+                                              </p>
+                                            </>
+                                          ) : (
+                                            <span className="rounded bg-destructive/20 px-1.5 py-0.5 text-[10px] font-bold text-destructive">
+                                              Stock insuf.
+                                            </span>
+                                          )}
+                                        </div>
+                                      </button>
+                                    );
+                                  })}
                               </div>
                             );
                           })()}
@@ -2329,7 +2549,7 @@ export function TablesPosView({
             await store.applyPromotionToSubAccount(currentSubAccount.id, rule);
           }}
           onClose={() => setShowCheckout(false)}
-          onPay={async (pmId, amount, methodName) => {
+          onPay={async (pmId, amount, methodName, feeAmount) => {
             const snapshotItems = [...currentSubItems];
             const remainingAfter = Math.max(
               0,
@@ -2356,7 +2576,14 @@ export function TablesPosView({
                 subtotal: currentSubAccount.subtotalAmount,
                 discount: currentSubAccount.discountAmount,
                 total: currentSubAccount.totalAmount,
-                paymentSummary: amount > 0 ? `Pagado (${methodName})` : "Cortesía 100% ($0)",
+                paymentFeeAmount: feeAmount > 0 ? feeAmount : undefined,
+                paymentMethodName: methodName,
+                paymentSummary:
+                  amount > 0
+                    ? feeAmount > 0
+                      ? `Pagado (${methodName} · incl. comisión ${formatCOP(feeAmount)})`
+                      : `Pagado (${methodName})`
+                    : "Cortesía 100% ($0)",
               });
             }
           }}
@@ -2378,6 +2605,49 @@ export function TablesPosView({
               customerName: customer.fullName,
               creditAmount: amount,
             });
+          }}
+          onRegisterBlacklistDebt={async (input) => {
+            const branchId = store.branch?.id;
+            if (!branchId) throw new Error("Sucursal no cargada");
+            const snapshotItems = [...currentSubItems];
+            const res = await apiFetch<{
+              customerId: string;
+              fullName: string;
+              phone: string;
+              creditStatus: "blacklist_blocked";
+              amountCharged: number;
+              newDebt: number;
+              subAccountClosed: boolean;
+            }>(
+              `/api/v1/branches/${branchId}/sub-accounts/${currentSubAccount.id}/blacklist-debt`,
+              {
+                method: "POST",
+                body: JSON.stringify(input),
+              },
+            );
+            await store.refresh();
+            toast({
+              kind: "warning",
+              title: "Deuda registrada en Lista Negra",
+              description: `${res.fullName} (${res.phone}) · Deuda: ${formatCOP(res.amountCharged)}`,
+            });
+            if (res.subAccountClosed) {
+              setShowCheckout(false);
+              setReceipt({
+                branchName: store.branch?.name ?? "LiquiStock Bar",
+                barBranding,
+                tableLabel: currentTableLabel,
+                subAccountLabel: currentSubAccount.label,
+                closedAt: new Date().toISOString(),
+                items: snapshotItems,
+                subtotal: currentSubAccount.subtotalAmount,
+                discount: currentSubAccount.discountAmount,
+                total: currentSubAccount.totalAmount,
+                paymentSummary: `Deuda sin pago · Lista Negra (Tel: ${res.phone})`,
+                customerName: res.fullName,
+                creditAmount: res.amountCharged,
+              });
+            }
           }}
         />
       )}
